@@ -1,6 +1,8 @@
-# build artifacts
-go-responder
-go-responder-static
+# build artifacts (root-level only - do not use a bare pattern here, it
+# would also match the cmd/go-responder/ source directory and silently
+# hide new files added under it from `git add`/`git status`)
+/go-responder
+/go-responder-static
 *.exe
 
 # test artifacts
