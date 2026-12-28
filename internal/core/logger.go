@@ -120,7 +120,7 @@ func hashcatMode(version string) string {
 // capture at the same time.
 var printMu sync.Mutex
 
-func printCapture(protocol, source, username, domain, version, detail string, isNew bool) {
+func printCapture(protocol, source, username, domain, workstation, version, detail string, isNew bool) {
 	printMu.Lock()
 	defer printMu.Unlock()
 
@@ -147,6 +147,13 @@ func printCapture(protocol, source, username, domain, version, detail string, is
 	} else {
 		fmt.Printf("   %sAccount%s  %s%s%s\n",
 			CDim, CReset, CWhiteBold, username, CReset)
+	}
+
+	// Workstation: the hostname of the device under test, from the NTLM
+	// Type3 message's Workstation field (visible in a packet capture, but
+	// otherwise easy to miss - lgandx/Responder#296).
+	if workstation != "" {
+		fmt.Printf("   %sHost%s     %s%s%s\n", CDim, CReset, CWhiteBold, workstation, CReset)
 	}
 
 	// Hash / password
@@ -200,7 +207,21 @@ func markCapturedFrom(source string) {
 // SaveCapture is the primary entry point for all hash/credential captures.
 // It deduplicates against the persistent DB, renders a capture card, writes
 // to the hashcat-compatible text file (new hashes only), and updates the DB.
+// Protocols that don't carry a workstation/hostname field (SNMP, Kerberos)
+// call this directly; everything that parses an NTLM Type3 message has one
+// available and should call SaveCaptureWithHost instead.
 func SaveCapture(protocol, source, username, domain, version, hash string) {
+	saveCapture(protocol, source, username, domain, "", version, hash)
+}
+
+// SaveCaptureWithHost is SaveCapture plus the client's NTLM Workstation name
+// (MS-NLMP WorkstationFields - lgandx/Responder#296), shown alongside the
+// account in the capture card and stored in the DB.
+func SaveCaptureWithHost(protocol, source, username, domain, workstation, version, hash string) {
+	saveCapture(protocol, source, username, domain, workstation, version, hash)
+}
+
+func saveCapture(protocol, source, username, domain, workstation, version, hash string) {
 	if !CaptureMultipleHashFromSameHost && AlreadyCapturedFrom(source) {
 		LogVerbose("Skipping capture from %s (CaptureMultipleHashFromSameHost=Off, already captured)", source)
 		return
@@ -225,7 +246,7 @@ func SaveCapture(protocol, source, username, domain, version, hash string) {
 		hashMu.Unlock()
 	}
 
-	printCapture(protocol, source, username, domain, version, hash, isNew)
+	printCapture(protocol, source, username, domain, workstation, version, hash, isNew)
 	markCapturedFrom(source)
 
 	if !isNew {
@@ -286,7 +307,7 @@ func SaveCleartext(protocol, source, username, domain, password string) {
 		hashMu.Unlock()
 	}
 
-	printCapture(protocol, source, username, domain, "CLEARTEXT", password, isNew)
+	printCapture(protocol, source, username, domain, "", "CLEARTEXT", password, isNew)
 	markCapturedFrom(source)
 
 	if isNew && HashDB != nil {

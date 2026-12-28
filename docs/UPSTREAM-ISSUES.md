@@ -5,6 +5,80 @@ the original Python [Responder](https://github.com/lgandx/Responder), to see
 which apply to this Go rewrite. Re-run this triage periodically as upstream
 gets new issues.
 
+## Resolved in go-responder
+
+- **#344** SMTP AUTH method downgrade - `server/smtp.go` now advertises and
+  handles `AUTH LOGIN`/`AUTH PLAIN` in addition to NTLM (all three on by
+  default, since this captures credentials from clients that can't do NTLM
+  at all - the issue's own example was a network printer - instead of just
+  weakening security). `-smtp-auth <list>` restricts which mechanisms are
+  advertised, for deliberate downgrade testing.
+- **#263** LDAPS / LDAP-over-TLS - `server/ldaps.go` listens on 636 and
+  feeds the existing `HandleLDAP` bind logic (no duplicated protocol code).
+  `-no-ldaps` to disable.
+- **#157** `SSLKEYLOGFILE` support - `server/tlsutil.go`'s
+  `tlsConfigWithKeyLog` wires `tls.Config.KeyLogWriter` to the env var,
+  applied to HTTPS, LDAPS and RDP's CredSSP TLS tunnel.
+- **#296** Display hostname of the device under test - `ParseNTLMAuthenticate`
+  now extracts the NTLM Type3 message's Workstation field; shown as a new
+  "Host" line in the capture card via `SaveCaptureWithHost`. Implemented in
+  the shared NTLM parser rather than SMB-only (as the upstream patch
+  proposed), so every protocol that authenticates via NTLM benefits, not
+  just SMB.
+- **#161** DCE-RPC not handling wmic/Impacket rpcmap - `server/dcerpc.go` had
+  no case for `ALTER_CONTEXT` (ptype 0x0e), which both tools send for
+  additional interfaces on an existing connection instead of a second BIND;
+  the PDU was silently dropped. Added `ALTER_CONTEXT`/`alter_context_resp`
+  handling, including issuing an NTLM challenge there if the client defers
+  auth to it.
+- A related, previously-undiagnosed bug found while auditing **#195**
+  ("parses broken/uncrackable NTLMv2 hashes"): go-responder reused one
+  fixed NTLM challenge for the entire process lifetime in random mode,
+  unlike upstream's per-connection `RandomChallenge()`. `GetChallenge()`
+  now returns a fresh random value per call unless `-c` gave a fixed one.
+  This isn't necessarily upstream's exact historical bug (that issue has no
+  attached pcap and stalled), but it's a real gap closed, and a step toward
+  not making the same mistake class upstream may have hit.
+
+## Audited - confirmed not applicable, with regression tests added
+
+- **#195** NTLMv2 parse robustness - `ParseNTLMAuthenticate`'s bounds checks
+  were audited directly and hardened with adversarial-offset and 200-case
+  fuzz tests; no panics or data corruption found. The original report's
+  exact root cause can't be reproduced without its pcap (never provided
+  upstream, issue stalled).
+- **#323** `WWW-Authenticate: Negotiate` causing missed hashes - confirmed
+  go-responder's HTTP/HTTPS/WinRM/Proxy servers only ever advertise plain
+  `NTLM`, never `Negotiate`, on every code path. Regression test added.
+- **#252** HTTP proxy timeout throwing an exception - not applicable
+  structurally: every read error in `HandleProxy` (timeout, EOF, or
+  otherwise) is handled identically via a plain `return`, never a panic.
+  Go's error-return idiom doesn't have Python's unhandled-exception-on-
+  timeout failure mode.
+- **#314/#208/#187/#259** `DontRespondTo`/`DontRespondToName` failing for
+  IPv4/IPv6/hostnames - audited and confirmed correct for all three, with
+  5 new tests including the literal IPv6 range example from Responder.conf's
+  own comment.
+- **#322** quiet mode not silencing "skipped" messages - go-responder has no
+  `-Q`/quiet flag at all; the closest equivalent (filter/dedup skip
+  messages) already only print under `-v`, so there's no noise to silence
+  by default.
+
+## Feature requests - portable, not yet in go-responder
+
+- **#296's MySQL mention / #299** MySQL handshake capture - see README's
+  feature-parity table: upstream itself never implemented this (only a
+  config toggle and a DNS SRV record), so there's no reference to port from.
+  Would be a new feature, not a port, if wanted.
+
+## Feature requests already implemented in go-responder
+
+- **#79/#142** IP/CIDR target filtering - done (`RespondTo`/`DontRespondTo`
+  with CIDR + ranges, see `core/filter.go`).
+- **#53** run without any poisoner - `-no-*` flags per poisoner/server.
+- **#149** NTLMv1 downgrade tied only to SMB1 - go-responder's `-lm` applies
+  uniformly to all protocols via `BuildNTLMChallenge`, not SMB1-gated.
+
 ## Already fixed by the Go rewrite (structural - nothing to do)
 
 - **Unicode/encoding bugs** (#29, #65, #77, #146): string index errors, hashes
@@ -30,47 +104,6 @@ gets new issues.
 - **OS/environment quirks** (~30 issues: WSL, AlmaLinux, macOS, resolvectl,
   netifaces failures, permission errors under specific distros): not
   applicable to a statically-linked Go binary.
-
-## Applicable bugs - worth auditing in go-responder
-
-- **#195 (open)** "parses broken/uncrackable NTLMv2 hashes" - audit
-  `core/ntlm.go:ParseNTLMAuthenticate`'s field-offset bounds checks against
-  the specific malformed Type3 messages reported upstream; not yet fuzzed.
-- **#323 (open)** A `WWW-Authenticate: Negotiate` header (instead of `NTLM`)
-  can cause clients to skip authentication, silently losing the hash - check
-  `server/http.go`/`https.go` always offer plain NTLM.
-- **#161 (open)** DCE-RPC doesn't handle `wmic`/Impacket `rpcmap` traffic -
-  `server/dcerpc.go` only handles a single BIND/AUTH3 context, no
-  alter-context/multiple-bind support; likely still reproducible.
-- **#252 (open)** HTTP_Proxy throws an exception on timeout instead of a
-  clean client error - check `server/proxy.go`'s timeout handling.
-- **#314/#208/#187/#259** `DontRespondTo`/`DontRespondToName` failing for
-  IPv4/IPv6/hostnames - `core/filter.go` looks correct on inspection but
-  hasn't been specifically tested against IPv6 source addresses.
-- **#322 (open)** quiet mode doesn't silence "skipped" log lines - go-responder
-  has no `-Q`/quiet flag at all yet; if added, make sure skip/dedup messages
-  respect it.
-
-## Feature requests - portable, not yet in go-responder
-
-- **#344 (open)** SMTP AUTH method downgrade (force LOGIN/PLAIN instead of
-  NTLM) - `server/smtp.go` currently only offers `AUTH NTLM`.
-- **#263** LDAPS / LDAP-over-TLS - `server/ldap.go` is plaintext/SASL only.
-- **#157** `SSLKEYLOGFILE` support for debugging HTTPS/LDAPS capture -
-  straightforward with Go's `crypto/tls` (`Config.KeyLogWriter`).
-- **#296 (open)** display the hostname of the device under test alongside
-  captures.
-- **#299 (open)** MySQL handshake capture - see README's feature-parity table;
-  upstream itself never implemented this, so there's no reference to port
-  from, but it would be a new (not ported) feature if wanted.
-
-## Feature requests already implemented in go-responder
-
-- **#79/#142** IP/CIDR target filtering - done (`RespondTo`/`DontRespondTo`
-  with CIDR + ranges, see `core/filter.go`).
-- **#53** run without any poisoner - `-no-*` flags per poisoner/server.
-- **#149** NTLMv1 downgrade tied only to SMB1 - go-responder's `-lm` applies
-  uniformly to all protocols via `BuildNTLMChallenge`, not SMB1-gated.
 
 ## Not applicable / not worth porting
 

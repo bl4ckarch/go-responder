@@ -83,9 +83,9 @@ func HandleMSSQL(c net.Conn) {
 				c.Write(wrapTDS(tdsSSPI, ntlmChallenge))
 
 			case 3:
-				hash, user, domain, ntlmVer, err := core.ParseNTLMAuthenticate(ntlm, challenge)
+				hash, user, domain, ws, ntlmVer, err := core.ParseNTLMAuthenticate(ntlm, challenge)
 				if err == nil {
-					core.SaveCapture("MSSQL", c.RemoteAddr().String(), user, domain, ntlmVer, hash)
+					core.SaveCaptureWithHost("MSSQL", c.RemoteAddr().String(), user, domain, ws, ntlmVer, hash)
 				}
 				c.Write(buildTDSError("Login failed for user."))
 				return

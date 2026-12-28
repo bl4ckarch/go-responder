@@ -113,11 +113,11 @@ func HandleSMB(conn net.Conn) {
 					if !challengeIssued {
 						return
 					}
-					hash, user, domain, ntlmVer, err := core.ParseNTLMAuthenticate(ntlm, challenge)
+					hash, user, domain, ws, ntlmVer, err := core.ParseNTLMAuthenticate(ntlm, challenge)
 					if err != nil {
 						return
 					}
-					core.SaveCapture("SMB", conn.RemoteAddr().String(), user, domain, ntlmVer, hash)
+					core.SaveCaptureWithHost("SMB", conn.RemoteAddr().String(), user, domain, ws, ntlmVer, hash)
 					sendNB(conn, smb1SessionSetupResp(msg, statusLogonFailure, nil))
 					return
 				}
@@ -155,11 +155,11 @@ func HandleSMB(conn net.Conn) {
 					if !challengeIssued {
 						return
 					}
-					hash, user, domain, ntlmVer, err := core.ParseNTLMAuthenticate(ntlm, challenge)
+					hash, user, domain, ws, ntlmVer, err := core.ParseNTLMAuthenticate(ntlm, challenge)
 					if err != nil {
 						return
 					}
-					core.SaveCapture("SMB", conn.RemoteAddr().String(), user, domain, ntlmVer, hash)
+					core.SaveCaptureWithHost("SMB", conn.RemoteAddr().String(), user, domain, ws, ntlmVer, hash)
 					sendNB(conn, smb2Error(smb2CmdSessionSetup, msgID, statusLogonFailure))
 					return
 				}

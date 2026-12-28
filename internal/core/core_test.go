@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"math/rand"
 	"net"
 	"os"
 	"path/filepath"
@@ -108,6 +109,46 @@ func TestInitSession_Fixed(t *testing.T) {
 func TestInitSession_InvalidHex(t *testing.T) {
 	InitSession("ZZZZZZZZZZZZZZZZ")
 	InitSession("")
+}
+
+// TestGetChallenge_RandomPerConnection matches upstream Responder's default
+// behavior (Responder.conf "Challenge = Random"): with no fixed challenge,
+// every call to GetChallenge must return a fresh value, not one value
+// reused for the whole process - each server handler fetches it exactly
+// once per connection and threads that single value through consistently.
+func TestGetChallenge_RandomPerConnection(t *testing.T) {
+	InitSession("")
+	if FixedChallenge {
+		t.Fatal("expected FixedChallenge=false after InitSession(\"\")")
+	}
+
+	seen := map[[8]byte]bool{}
+	for i := 0; i < 20; i++ {
+		seen[GetChallenge()] = true
+	}
+	if len(seen) < 15 { // allow for the astronomically unlikely collision
+		t.Fatalf("expected ~20 distinct challenges, got %d distinct values", len(seen))
+	}
+
+	if ChallengeHexStr() != "Random (new per connection)" {
+		t.Fatalf("unexpected ChallengeHexStr in random mode: %q", ChallengeHexStr())
+	}
+}
+
+// TestGetChallenge_FixedIsStable ensures -c <hex> still returns the exact
+// same value on every call (no accidental rotation when fixed).
+func TestGetChallenge_FixedIsStable(t *testing.T) {
+	InitSession("aabbccddeeff0011")
+	if !FixedChallenge {
+		t.Fatal("expected FixedChallenge=true after InitSession with a hex value")
+	}
+	want := GetChallenge()
+	for i := 0; i < 10; i++ {
+		if got := GetChallenge(); got != want {
+			t.Fatalf("fixed challenge changed between calls: want %x got %x", want, got)
+		}
+	}
+	InitSession("") // restore random mode for subsequent tests
 }
 
 func TestGenMachineName(t *testing.T) {
@@ -247,6 +288,83 @@ func TestShouldRespond_RespondToName(t *testing.T) {
 	}
 }
 
+// ─── IPv6 filter tests (upstream issues #314/#208/#187/#259 report
+// DontRespondTo/DontRespondToName failing for IPv4/IPv6/names) ────────────
+
+func TestAddrToIP_IPv6(t *testing.T) {
+	udp := &net.UDPAddr{IP: net.ParseIP("fe80::e059:5c8f:a486:a4ea"), Port: 5355}
+	got := AddrToIP(udp)
+	if got == nil || !got.Equal(net.ParseIP("fe80::e059:5c8f:a486:a4ea")) {
+		t.Fatalf("UDPAddr IPv6: got %s", got)
+	}
+}
+
+func TestShouldRespond_DontRespondTo_IPv6Exact(t *testing.T) {
+	DontRespondIPs = ParseIPList("fe80::e059:5c8f:a486:a4ea")
+	defer func() { DontRespondIPs = nil }()
+
+	blocked := &net.UDPAddr{IP: net.ParseIP("fe80::e059:5c8f:a486:a4ea"), Port: 5355}
+	if ShouldRespond(blocked, "HOST") {
+		t.Fatal("should NOT respond to blocked IPv6 address")
+	}
+	allowed := &net.UDPAddr{IP: net.ParseIP("fe80::e059:5c8f:a486:a4eb"), Port: 5355}
+	if !ShouldRespond(allowed, "HOST") {
+		t.Fatal("should respond to a different IPv6 address")
+	}
+}
+
+// Exercises the exact example from Responder.conf's own comment:
+// "DontRespondTo = ..., fe80::e059:5c8f:a486:a4ea-a4ef, ..."
+func TestShouldRespond_DontRespondTo_IPv6Range(t *testing.T) {
+	_, _, ranges := ParseIPFilterList("fe80::e059:5c8f:a486:a4ea-a4ef")
+	if len(ranges) != 1 {
+		t.Fatalf("expected 1 IPv6 range parsed, got %d", len(ranges))
+	}
+	DontRespondRanges = ranges
+	defer func() { DontRespondRanges = nil }()
+
+	inRange := &net.UDPAddr{IP: net.ParseIP("fe80::e059:5c8f:a486:a4ec"), Port: 5355}
+	if ShouldRespond(inRange, "HOST") {
+		t.Fatal("should NOT respond to an IPv6 address inside the blocked range")
+	}
+	outOfRange := &net.UDPAddr{IP: net.ParseIP("fe80::e059:5c8f:a486:a4f0"), Port: 5355}
+	if !ShouldRespond(outOfRange, "HOST") {
+		t.Fatal("should respond to an IPv6 address outside the blocked range")
+	}
+}
+
+func TestShouldRespond_RespondTo_IPv6CIDR(t *testing.T) {
+	_, nets, _ := ParseIPFilterList("2001:db8::/32")
+	if len(nets) != 1 {
+		t.Fatalf("expected 1 IPv6 CIDR parsed, got %d", len(nets))
+	}
+	RespondToNets = nets
+	defer func() { RespondToNets = nil }()
+
+	inside := &net.UDPAddr{IP: net.ParseIP("2001:db8::8a2e:370:7334"), Port: 5355}
+	if !ShouldRespond(inside, "HOST") {
+		t.Fatal("should respond to an IPv6 address inside the allowlisted CIDR")
+	}
+	outside := &net.UDPAddr{IP: net.ParseIP("2001:db9::1"), Port: 5355}
+	if ShouldRespond(outside, "HOST") {
+		t.Fatal("should NOT respond to an IPv6 address outside the allowlisted CIDR")
+	}
+}
+
+// DontRespondToName must work regardless of whether the source address
+// (unused for name matching, but passed through) is IPv4 or IPv6.
+func TestShouldRespond_DontRespondToName_IPv6Source(t *testing.T) {
+	DontRespondNames = ParseNameList("BADHOST")
+	defer func() { DontRespondNames = nil }()
+	src := &net.UDPAddr{IP: net.ParseIP("fe80::1"), Port: 5355}
+	if ShouldRespond(src, "BADHOST") {
+		t.Fatal("should NOT respond to blocked name from an IPv6 source")
+	}
+	if !ShouldRespond(src, "GOODHOST") {
+		t.Fatal("should respond to a non-blocked name from an IPv6 source")
+	}
+}
+
 // ─── ntlm.go ─────────────────────────────────────────────────────────────────
 
 func TestUTF16RoundTrip(t *testing.T) {
@@ -324,7 +442,7 @@ func TestParseNTLMAuthenticate_NTLMv2(t *testing.T) {
 	blob := make([]byte, 28)
 	ntResp := append(ntProofStr, blob...)
 	msg := buildType3("DOMAIN", "user", lmResp, ntResp)
-	hash, user, domain, ver, err := ParseNTLMAuthenticate(msg, challenge)
+	hash, user, domain, _, ver, err := ParseNTLMAuthenticate(msg, challenge)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -349,7 +467,7 @@ func TestParseNTLMAuthenticate_NTLMv1(t *testing.T) {
 	lmResp := make([]byte, 24)
 	ntResp := make([]byte, 24)
 	msg := buildType3("CORP", "alice", lmResp, ntResp)
-	hash, user, domain, ver, err := ParseNTLMAuthenticate(msg, challenge)
+	hash, user, domain, _, ver, err := ParseNTLMAuthenticate(msg, challenge)
 	if err != nil {
 		t.Fatalf("NTLMv1 parse error: %v", err)
 	}
@@ -369,25 +487,81 @@ func TestParseNTLMAuthenticate_NTLMv1(t *testing.T) {
 
 func TestParseNTLMAuthenticate_Errors(t *testing.T) {
 	challenge := GetChallenge()
-	_, _, _, _, err := ParseNTLMAuthenticate([]byte("GARBAGE"), challenge)
+	_, _, _, _, _, err := ParseNTLMAuthenticate([]byte("GARBAGE"), challenge)
 	if err == nil {
 		t.Fatal("expected error for garbage input")
 	}
 	msg := buildType1(0x00000001, "", "")
-	_, _, _, _, err = ParseNTLMAuthenticate(msg, challenge)
+	_, _, _, _, _, err = ParseNTLMAuthenticate(msg, challenge)
 	if err == nil {
 		t.Fatal("expected error for type 1 message")
 	}
-	_, _, _, _, err = ParseNTLMAuthenticate([]byte("NTLMSSP\x00\x03\x00\x00\x00"), challenge)
+	_, _, _, _, _, err = ParseNTLMAuthenticate([]byte("NTLMSSP\x00\x03\x00\x00\x00"), challenge)
 	if err == nil {
 		t.Fatal("expected error for too-short type 3")
 	}
 	lm := make([]byte, 4)
 	nt := make([]byte, 8)
 	msg2 := buildType3("D", "u", lm, nt)
-	_, _, _, _, err = ParseNTLMAuthenticate(msg2, challenge)
+	_, _, _, _, _, err = ParseNTLMAuthenticate(msg2, challenge)
 	if err == nil {
 		t.Fatal("expected error for too-short NtResponse")
+	}
+}
+
+// TestParseNTLMAuthenticate_MalformedOffsets hardens against the class of
+// bug reported in upstream Responder issue #195 ("parses broken/uncrackable
+// NTLMv2 hashes") by throwing adversarial field offsets/lengths at the
+// parser: it must either return a clean error or a self-consistent result,
+// and must never panic.
+func TestParseNTLMAuthenticate_MalformedOffsets(t *testing.T) {
+	challenge := GetChallenge()
+
+	mustNotPanic := func(name string, data []byte) {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("%s: panicked: %v", name, r)
+			}
+		}()
+		ParseNTLMAuthenticate(data, challenge)
+	}
+
+	// Valid header/signature but a field offset that points past the end
+	// of the buffer.
+	huge := buildType3("DOMAIN", "user", make([]byte, 24), make([]byte, 44))
+	binary.LittleEndian.PutUint32(huge[24:28], 0xFFFFFFFF) // NtResponse offset
+	mustNotPanic("huge NtResponse offset", huge)
+
+	// Field length claims more bytes than exist in the buffer.
+	overLen := buildType3("DOMAIN", "user", make([]byte, 24), make([]byte, 44))
+	binary.LittleEndian.PutUint16(overLen[20:22], 0xFFFF) // NtResponse length
+	binary.LittleEndian.PutUint16(overLen[22:24], 0xFFFF)
+	mustNotPanic("oversized NtResponse length", overLen)
+
+	// Overlapping fields: NtResponse and Domain claim the same bytes.
+	overlap := buildType3("DOMAIN", "user", make([]byte, 24), make([]byte, 44))
+	ntOff := binary.LittleEndian.Uint32(overlap[24:28])
+	binary.LittleEndian.PutUint32(overlap[36:40], ntOff) // Domain offset = NtResponse offset
+	mustNotPanic("overlapping fields", overlap)
+
+	// Zero-length NtResponse (should error, not crash or fabricate a hash).
+	zeroNt := buildType3("DOMAIN", "user", make([]byte, 24), nil)
+	if _, _, _, _, _, err := ParseNTLMAuthenticate(zeroNt, challenge); err == nil {
+		t.Error("expected an error for zero-length NtResponse, got nil")
+	}
+
+	// A handful of purely random buffers of varying length, deterministic
+	// seed so failures are reproducible.
+	rng := rand.New(rand.NewSource(42))
+	for i := 0; i < 200; i++ {
+		n := rng.Intn(256)
+		buf := make([]byte, n)
+		rng.Read(buf)
+		if n >= 12 {
+			copy(buf, NTLMSSPSig)
+			binary.LittleEndian.PutUint32(buf[8:12], 3) // force type 3 dispatch
+		}
+		mustNotPanic("random fuzz", buf)
 	}
 }
 

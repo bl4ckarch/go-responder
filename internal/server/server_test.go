@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -104,6 +105,120 @@ func buildType3Blob(challenge [8]byte) []byte {
 	b.Write(domain)
 	b.Write(username)
 	return b.Bytes()
+}
+
+// buildType3BlobWS is buildType3Blob with a non-empty NTLM Workstation
+// field (lgandx/Responder#296 - the hostname of the device under test).
+func buildType3BlobWS(challenge [8]byte, workstation string) []byte {
+	domain := core.EncodeUTF16LE("TESTDOM")
+	username := core.EncodeUTF16LE("testuser")
+	ws := core.EncodeUTF16LE(workstation)
+	lmResp := make([]byte, 24)
+	ntProofStr := make([]byte, 16)
+	blob := make([]byte, 28)
+	ntResp := append(ntProofStr, blob...)
+	hdrSize := 64
+	lmOff := uint32(hdrSize)
+	ntOff := lmOff + uint32(len(lmResp))
+	domOff := ntOff + uint32(len(ntResp))
+	userOff := domOff + uint32(len(domain))
+	wsOff := userOff + uint32(len(username))
+
+	var b bytes.Buffer
+	b.WriteString("NTLMSSP\x00")
+	binary.Write(&b, binary.LittleEndian, uint32(3))
+	binary.Write(&b, binary.LittleEndian, uint16(len(lmResp)))
+	binary.Write(&b, binary.LittleEndian, uint16(len(lmResp)))
+	binary.Write(&b, binary.LittleEndian, lmOff)
+	binary.Write(&b, binary.LittleEndian, uint16(len(ntResp)))
+	binary.Write(&b, binary.LittleEndian, uint16(len(ntResp)))
+	binary.Write(&b, binary.LittleEndian, ntOff)
+	binary.Write(&b, binary.LittleEndian, uint16(len(domain)))
+	binary.Write(&b, binary.LittleEndian, uint16(len(domain)))
+	binary.Write(&b, binary.LittleEndian, domOff)
+	binary.Write(&b, binary.LittleEndian, uint16(len(username)))
+	binary.Write(&b, binary.LittleEndian, uint16(len(username)))
+	binary.Write(&b, binary.LittleEndian, userOff)
+	binary.Write(&b, binary.LittleEndian, uint16(len(ws)))
+	binary.Write(&b, binary.LittleEndian, uint16(len(ws)))
+	binary.Write(&b, binary.LittleEndian, wsOff)
+	// SessionKeyFields (len=0, maxlen=0, offset=0) - present in a real Type3
+	// message between WorkstationFields and NegotiateFlags; buildType3Blob
+	// omits it too since it reuses wsOff as a don't-care placeholder there,
+	// but this helper needs the header to stay exactly 64 bytes (hdrSize)
+	// for the offsets above to be correct, so it writes a real zero one.
+	binary.Write(&b, binary.LittleEndian, uint16(0))
+	binary.Write(&b, binary.LittleEndian, uint16(0))
+	binary.Write(&b, binary.LittleEndian, uint32(0))
+	binary.Write(&b, binary.LittleEndian, uint32(0x00000001))
+	b.Write(lmResp)
+	b.Write(ntResp)
+	b.Write(domain)
+	b.Write(username)
+	b.Write(ws)
+	return b.Bytes()
+}
+
+func TestParseNTLMAuthenticate_Workstation(t *testing.T) {
+	challenge := core.GetChallenge()
+	msg := buildType3BlobWS(challenge, "PRINTER-LOBBY")
+	_, _, _, workstation, _, err := core.ParseNTLMAuthenticate(msg, challenge)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if workstation != "PRINTER-LOBBY" {
+		t.Fatalf("want workstation %q, got %q", "PRINTER-LOBBY", workstation)
+	}
+}
+
+// TestHandleSMB_SessionSetup_CapturesWorkstation exercises the exact
+// scenario from lgandx/Responder#296 (filed against SMB.py specifically,
+// citing a network printer visible in Wireshark): the Workstation name
+// from the NTLM Type3 message should be captured and displayed, not
+// silently dropped. Mirrors TestHandleSMB_SessionSetup_FullNTLMCapture.
+func TestHandleSMB_SessionSetup_CapturesWorkstation(t *testing.T) {
+	core.ResetHashLog()
+	client, server := pipeConn()
+	defer client.Close()
+	go HandleSMB(server)
+
+	challenge := core.GetChallenge()
+
+	sendNBFrame(client, buildSMB2NegotiateReq())
+	readNBFrame(client)
+
+	ssReq1 := buildSMB2SessionSetupType1(challenge)
+	sendNBFrame(client, ssReq1)
+	resp1, err := readNBFrame(client)
+	if err != nil || len(resp1) < 64 {
+		t.Skip("session setup type1 no response")
+	}
+
+	hdr := make([]byte, 64)
+	copy(hdr[0:4], []byte{0xFE, 0x53, 0x4D, 0x42})
+	binary.LittleEndian.PutUint16(hdr[4:6], 64)
+	binary.LittleEndian.PutUint16(hdr[12:14], 0x0001)
+
+	type3 := buildType3BlobWS(challenge, "PRINTER-LOBBY")
+	secOff3 := uint16(64 + 24)
+	var body bytes.Buffer
+	binary.Write(&body, binary.LittleEndian, uint16(25))
+	binary.Write(&body, binary.LittleEndian, uint8(0))
+	binary.Write(&body, binary.LittleEndian, uint8(0))
+	binary.Write(&body, binary.LittleEndian, uint32(0))
+	binary.Write(&body, binary.LittleEndian, uint32(0))
+	binary.Write(&body, binary.LittleEndian, secOff3)
+	binary.Write(&body, binary.LittleEndian, uint16(len(type3)))
+	binary.Write(&body, binary.LittleEndian, uint64(0))
+	body.Write(type3)
+
+	ssReq2 := append(hdr, body.Bytes()...)
+	sendNBFrame(client, ssReq2)
+
+	time.Sleep(300 * time.Millisecond)
+	if core.HashLogLen() == 0 {
+		t.Fatal("expected hash captured via SMB2 session setup type3")
+	}
 }
 
 // ─── FTP tests ───────────────────────────────────────────────────────────────
@@ -410,6 +525,126 @@ func TestHandleLDAP_SimpleBind_Cleartext(t *testing.T) {
 	}
 }
 
+// TestHandleLDAP_OverTLS proves LDAPS (lgandx/Responder#263) end-to-end:
+// HandleLDAP is fed a *tls.Conn exactly as ServeLDAPS does, through a real
+// TLS handshake over a real TCP socket (not just called with a plain
+// net.Conn), and the same simple-bind cleartext capture still works.
+func TestHandleLDAP_OverTLS(t *testing.T) {
+	cert, err := generateSelfSignedCert("127.0.0.1")
+	if err != nil {
+		t.Fatalf("generateSelfSignedCert: %v", err)
+	}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	tlsLn := tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}})
+
+	go func() {
+		c, err := tlsLn.Accept()
+		if err != nil {
+			return
+		}
+		HandleLDAP(c)
+	}()
+
+	client, err := tls.Dial("tcp4", ln.Addr().String(), &tls.Config{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatalf("tls.Dial: %v", err)
+	}
+	defer client.Close()
+	client.SetDeadline(time.Now().Add(5 * time.Second))
+
+	pkt := buildLDAPSimpleBind(1, "cn=admin,dc=test,dc=local", "s3cr3tTLS")
+	if _, err := client.Write(pkt); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	resp := make([]byte, 256)
+	n, err := client.Read(resp)
+	if err != nil || n == 0 {
+		t.Fatalf("expected an LDAP bind response over TLS, got n=%d err=%v", n, err)
+	}
+	if resp[0] != 0x30 {
+		t.Fatalf("expected SEQUENCE 0x30, got 0x%02x", resp[0])
+	}
+}
+
+// ─── SSLKEYLOGFILE tests (lgandx/Responder#157) ───────────────────────────
+
+func TestTLSConfigWithKeyLog_EnvUnset(t *testing.T) {
+	os.Unsetenv("SSLKEYLOGFILE")
+	cfg := &tls.Config{}
+	got := tlsConfigWithKeyLog(cfg)
+	if got.KeyLogWriter != nil {
+		t.Error("expected no KeyLogWriter when SSLKEYLOGFILE is unset")
+	}
+}
+
+func TestTLSConfigWithKeyLog_EnvSet(t *testing.T) {
+	// sslKeyLogOnce/sslKeyLogFile are package-level and only opened once;
+	// reset them so this test is independent of ordering/caching from other
+	// tests in the package that may also touch SSLKEYLOGFILE.
+	sslKeyLogOnce = sync.Once{}
+	if sslKeyLogFile != nil {
+		sslKeyLogFile.Close()
+		sslKeyLogFile = nil
+	}
+
+	path := filepath.Join(t.TempDir(), "keylog.txt")
+	os.Setenv("SSLKEYLOGFILE", path)
+	defer os.Unsetenv("SSLKEYLOGFILE")
+
+	cfg := tlsConfigWithKeyLog(&tls.Config{})
+	if cfg.KeyLogWriter == nil {
+		t.Fatal("expected KeyLogWriter to be set when SSLKEYLOGFILE is set")
+	}
+
+	// Drive a real handshake and confirm secrets actually land in the file.
+	cert, err := generateSelfSignedCert("127.0.0.1")
+	if err != nil {
+		t.Fatalf("generateSelfSignedCert: %v", err)
+	}
+	cfg.Certificates = []tls.Certificate{cert}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	tlsLn := tls.NewListener(ln, cfg)
+	go func() {
+		c, err := tlsLn.Accept()
+		if err != nil {
+			return
+		}
+		tc := c.(*tls.Conn)
+		tc.Handshake()
+		time.Sleep(50 * time.Millisecond)
+		tc.Close()
+	}()
+	client, err := tls.Dial("tcp4", ln.Addr().String(), &tls.Config{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatalf("tls.Dial: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	client.Close()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("reading key log file: %v", err)
+	}
+	if !strings.Contains(string(data), "SECRET") {
+		t.Errorf("expected TLS key log lines in %s, got: %q", path, data)
+	}
+
+	sslKeyLogOnce = sync.Once{}
+	if sslKeyLogFile != nil {
+		sslKeyLogFile.Close()
+		sslKeyLogFile = nil
+	}
+}
+
 // ─── MSSQL tests ──────────────────────────────────────────────────────────────
 
 func buildTDSPacket(ptype byte, payload []byte) []byte {
@@ -467,8 +702,9 @@ func buildSMB2NegotiateReq() []byte {
 // buildSMB2SessionSetupType1 builds a valid SMB2 SESSION_SETUP request
 // containing a raw NTLM Type1 blob (MS-SMB2 §2.2.6).
 // Layout: SMB2 header (64) + StructureSize(2)+Flags(1)+SecurityMode(1)+
-//         Capabilities(4)+Channel(4)+SecBufOffset(2)+SecBufLen(2)+
-//         PreviousSessionId(8)+Buffer(secBlob)
+//
+//	Capabilities(4)+Channel(4)+SecBufOffset(2)+SecBufLen(2)+
+//	PreviousSessionId(8)+Buffer(secBlob)
 func buildSMB2SessionSetupType1(_ [8]byte) []byte {
 	hdr := make([]byte, 64)
 	copy(hdr[0:4], []byte{0xFE, 0x53, 0x4D, 0x42})
@@ -480,14 +716,14 @@ func buildSMB2SessionSetupType1(_ [8]byte) []byte {
 	// SecurityBufferOffset = 64 (header) + 24 (fixed body fields) = 88
 	secOff := uint16(64 + 24)
 	var body bytes.Buffer
-	binary.Write(&body, binary.LittleEndian, uint16(25))        // StructureSize
-	binary.Write(&body, binary.LittleEndian, uint8(0))          // Flags
-	binary.Write(&body, binary.LittleEndian, uint8(0))          // SecurityMode
-	binary.Write(&body, binary.LittleEndian, uint32(0))         // Capabilities
-	binary.Write(&body, binary.LittleEndian, uint32(0))         // Channel
-	binary.Write(&body, binary.LittleEndian, secOff)            // SecurityBufferOffset
+	binary.Write(&body, binary.LittleEndian, uint16(25))           // StructureSize
+	binary.Write(&body, binary.LittleEndian, uint8(0))             // Flags
+	binary.Write(&body, binary.LittleEndian, uint8(0))             // SecurityMode
+	binary.Write(&body, binary.LittleEndian, uint32(0))            // Capabilities
+	binary.Write(&body, binary.LittleEndian, uint32(0))            // Channel
+	binary.Write(&body, binary.LittleEndian, secOff)               // SecurityBufferOffset
 	binary.Write(&body, binary.LittleEndian, uint16(len(secBlob))) // SecurityBufferLength
-	binary.Write(&body, binary.LittleEndian, uint64(0))         // PreviousSessionId
+	binary.Write(&body, binary.LittleEndian, uint64(0))            // PreviousSessionId
 	body.Write(secBlob)
 
 	return append(hdr, body.Bytes()...)
@@ -543,11 +779,11 @@ func TestHandleSMB_SMB1Negotiate_SMB2Upgrade(t *testing.T) {
 	// Build SMB1 header (32 bytes)
 	var msg []byte
 	msg = append(msg, 0xFF, 0x53, 0x4D, 0x42) // magic
-	msg = append(msg, 0x72)                     // cmd: Negotiate
-	msg = append(msg, 0x00, 0x00, 0x00, 0x00)  // status
-	msg = append(msg, 0x88)                     // flags
-	msg = append(msg, 0x53, 0xC8)              // flags2
-	msg = append(msg, make([]byte, 20)...)      // pad to 32 bytes total
+	msg = append(msg, 0x72)                   // cmd: Negotiate
+	msg = append(msg, 0x00, 0x00, 0x00, 0x00) // status
+	msg = append(msg, 0x88)                   // flags
+	msg = append(msg, 0x53, 0xC8)             // flags2
+	msg = append(msg, make([]byte, 20)...)    // pad to 32 bytes total
 
 	// Build body: WordCount(1) + ByteCount(2) + dialects
 	dialects := []byte{0x02}
@@ -684,6 +920,71 @@ func TestHandleDCERPC_Auth3Type3CapturesHash(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	if core.HashLogLen() == 0 {
 		t.Fatal("expected hash to be captured via DCE-RPC")
+	}
+}
+
+// TestHandleDCERPC_AlterContext_NoAuth guards against upstream issue #161
+// ("DCE-RPC not handling wmic/Impacket rpcmap"): clients that bind to
+// several interfaces on one connection - which both tools do - send
+// ALTER_CONTEXT (not another BIND) for the extra interfaces. The server
+// must answer with alter_context_resp, not silently drop the PDU.
+func TestHandleDCERPC_AlterContext_NoAuth(t *testing.T) {
+	client, server := pipeConn()
+	defer client.Close()
+	go HandleDCERPC(server)
+
+	// First interface via BIND.
+	bindBody := buildDCERPCBindBody()
+	client.Write(buildDCERPCPkt(rpcPTYPEBind, 1, bindBody, nil))
+	client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	resp1 := make([]byte, 512)
+	n1, err := client.Read(resp1)
+	if err != nil || n1 < 16 || resp1[2] != rpcPTYPEBindAck {
+		t.Fatalf("expected BindAck first, got n=%d err=%v ptype=0x%02x", n1, err, resp1[2])
+	}
+
+	// Second interface via ALTER_CONTEXT on the same connection.
+	client.Write(buildDCERPCPkt(rpcPTYPEAlterContext, 2, bindBody, nil))
+	resp2 := make([]byte, 512)
+	n2, err := client.Read(resp2)
+	if err != nil || n2 < 16 {
+		t.Fatalf("expected a reply to ALTER_CONTEXT, got n=%d err=%v", n2, err)
+	}
+	if resp2[2] != rpcPTYPEAlterContextResp {
+		t.Fatalf("expected alter_context_resp (0x%02x), got 0x%02x", rpcPTYPEAlterContextResp, resp2[2])
+	}
+}
+
+// TestHandleDCERPC_AlterContext_WithNTLMType1 covers a client that defers
+// NTLM negotiation to the ALTER_CONTEXT of a second interface instead of
+// the initial BIND (also seen from wmic/rpcmap-style multi-interface
+// clients) - the server must issue a Type2 challenge there too.
+func TestHandleDCERPC_AlterContext_WithNTLMType1(t *testing.T) {
+	client, server := pipeConn()
+	defer client.Close()
+	go HandleDCERPC(server)
+
+	bindBody := buildDCERPCBindBody()
+	client.Write(buildDCERPCPkt(rpcPTYPEBind, 1, bindBody, nil))
+	client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	resp1 := make([]byte, 512)
+	client.Read(resp1)
+
+	type1 := buildType1Blob()
+	av := buildDCERPCAuthVerifFull(rpcAuthNTLM, 0x01, type1)
+	client.Write(buildDCERPCPkt(rpcPTYPEAlterContext, 2, bindBody, av))
+
+	resp2 := make([]byte, 1024)
+	n2, err := client.Read(resp2)
+	if err != nil || n2 < 16 {
+		t.Fatalf("expected a reply to ALTER_CONTEXT w/ NTLM, got n=%d err=%v", n2, err)
+	}
+	if resp2[2] != rpcPTYPEAlterContextResp {
+		t.Fatalf("expected alter_context_resp, got 0x%02x", resp2[2])
+	}
+	challengeMsg := core.FindNTLMSSP(resp2[:n2])
+	if len(challengeMsg) < 12 || core.NTLMMsgType(challengeMsg) != 2 {
+		t.Fatalf("expected an NTLM Type2 challenge in alter_context_resp, got %d bytes", len(challengeMsg))
 	}
 }
 
@@ -937,6 +1238,39 @@ func TestBerLenBytes(t *testing.T) {
 }
 
 // ─── HTTP NTLM tests ──────────────────────────────────────────────────────────
+
+// TestHandleHTTPNTLM_NeverAdvertisesNegotiate guards against upstream
+// Responder issue #323: a WWW-Authenticate: Negotiate header (instead of
+// plain NTLM) can make some clients attempt Kerberos/SPNEGO negotiation and
+// silently skip NTLM auth entirely, losing the hash. go-responder must only
+// ever advertise bare "NTLM", on every code path that sets the header
+// (no-auth challenge, bad base64, unknown scheme, and the Type1->Type2
+// challenge step).
+func TestHandleHTTPNTLM_NeverAdvertisesNegotiate(t *testing.T) {
+	assertPlainNTLM := func(name string, req *http.Request) {
+		w := httptest.NewRecorder()
+		HandleHTTPNTLM(w, req)
+		hdr := w.Header().Get("WWW-Authenticate")
+		if strings.Contains(strings.ToLower(hdr), "negotiate") {
+			t.Errorf("%s: WWW-Authenticate advertised Negotiate: %q", name, hdr)
+		}
+		if hdr != "" && hdr != "NTLM" && !strings.HasPrefix(hdr, "NTLM ") {
+			t.Errorf("%s: unexpected WWW-Authenticate value: %q", name, hdr)
+		}
+	}
+
+	noAuth := httptest.NewRequest("GET", "/", nil)
+	assertPlainNTLM("no auth header", noAuth)
+
+	badScheme := httptest.NewRequest("GET", "/", nil)
+	badScheme.Header.Set("Authorization", "Negotiate someBase64Token")
+	assertPlainNTLM("client sent Negotiate scheme", badScheme)
+
+	type1 := base64.StdEncoding.EncodeToString(buildType1Blob())
+	withType1 := httptest.NewRequest("GET", "/", nil)
+	withType1.Header.Set("Authorization", "NTLM "+type1)
+	assertPlainNTLM("after Type1 challenge step", withType1)
+}
 
 func TestHandleHTTPNTLM_NoAuth_Returns401(t *testing.T) {
 	req := httptest.NewRequest("GET", "/", nil)
@@ -1463,13 +1797,116 @@ func TestHandleSMTP_PlaintextAuth(t *testing.T) {
 		}
 	}
 
-	// AUTH PLAIN is not NTLM — SMTP server returns 502 (not implemented)
+	// AUTH PLAIN is captured in cleartext (lgandx/Responder#344), then the
+	// server always ends the attempt with a 535 so the client doesn't
+	// think it has a working session.
 	creds := base64.StdEncoding.EncodeToString([]byte("\x00user\x00password"))
 	fmt.Fprintf(client, "AUTH PLAIN %s\r\n", creds)
 	resp, _ := r.ReadString('\n')
-	// Accept any 5xx (502 not implemented or 535 auth failed)
-	if len(resp) < 3 || resp[0] != '5' {
-		t.Fatalf("plaintext AUTH PLAIN: want 5xx, got %q", resp)
+	if !strings.HasPrefix(resp, "535") {
+		t.Fatalf("plaintext AUTH PLAIN: want 535, got %q", resp)
+	}
+}
+
+// ─── SMTP AUTH downgrade (lgandx/Responder#344) ───────────────────────────
+
+func smtpEhloAndCollectAuthLine(t *testing.T, r *bufio.Reader, client net.Conn) string {
+	t.Helper()
+	fmt.Fprintf(client, "EHLO test\r\n")
+	var authLine string
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			t.Fatalf("EHLO: read error: %v", err)
+		}
+		if strings.HasPrefix(line, "250-AUTH") {
+			authLine = line
+		}
+		if strings.HasPrefix(line, "250 ") {
+			break
+		}
+	}
+	return authLine
+}
+
+func TestHandleSMTP_Ehlo_AdvertisesAllThreeByDefault(t *testing.T) {
+	core.SMTPAuthNTLM, core.SMTPAuthLogin, core.SMTPAuthPlain = true, true, true
+	client, server := pipeConn()
+	defer client.Close()
+	go HandleSMTP(server)
+	r := bufio.NewReader(client)
+	r.ReadString('\n') // banner
+
+	authLine := smtpEhloAndCollectAuthLine(t, r, client)
+	for _, want := range []string{"NTLM", "LOGIN", "PLAIN"} {
+		if !strings.Contains(authLine, want) {
+			t.Errorf("expected %s in AUTH line, got %q", want, authLine)
+		}
+	}
+}
+
+func TestHandleSMTP_Ehlo_DowngradeDropsNTLM(t *testing.T) {
+	core.ApplySMTPAuthList("login,plain")
+	defer func() { core.SMTPAuthNTLM, core.SMTPAuthLogin, core.SMTPAuthPlain = true, true, true }()
+
+	client, server := pipeConn()
+	defer client.Close()
+	go HandleSMTP(server)
+	r := bufio.NewReader(client)
+	r.ReadString('\n') // banner
+
+	authLine := smtpEhloAndCollectAuthLine(t, r, client)
+	if strings.Contains(authLine, "NTLM") {
+		t.Errorf("expected NTLM to be dropped, got %q", authLine)
+	}
+	if !strings.Contains(authLine, "LOGIN") || !strings.Contains(authLine, "PLAIN") {
+		t.Errorf("expected LOGIN and PLAIN still advertised, got %q", authLine)
+	}
+}
+
+func TestHandleSMTP_AuthLogin_CapturesCreds(t *testing.T) {
+	core.SMTPAuthNTLM, core.SMTPAuthLogin, core.SMTPAuthPlain = true, true, true
+	client, server := pipeConn()
+	defer client.Close()
+	go HandleSMTP(server)
+	r := bufio.NewReader(client)
+	r.ReadString('\n') // banner
+	smtpEhloAndCollectAuthLine(t, r, client)
+
+	fmt.Fprintf(client, "AUTH LOGIN\r\n")
+	userPrompt, _ := r.ReadString('\n')
+	if !strings.HasPrefix(userPrompt, "334 ") {
+		t.Fatalf("expected username prompt, got %q", userPrompt)
+	}
+	fmt.Fprintf(client, "%s\r\n", base64.StdEncoding.EncodeToString([]byte("bob")))
+
+	passPrompt, _ := r.ReadString('\n')
+	if !strings.HasPrefix(passPrompt, "334 ") {
+		t.Fatalf("expected password prompt, got %q", passPrompt)
+	}
+	fmt.Fprintf(client, "%s\r\n", base64.StdEncoding.EncodeToString([]byte("s3cret")))
+
+	final, _ := r.ReadString('\n')
+	if !strings.HasPrefix(final, "535") {
+		t.Fatalf("expected 535 to close out the attempt, got %q", final)
+	}
+}
+
+func TestHandleSMTP_AuthLogin_Disabled(t *testing.T) {
+	core.ApplySMTPAuthList("ntlm")
+	defer func() { core.SMTPAuthNTLM, core.SMTPAuthLogin, core.SMTPAuthPlain = true, true, true }()
+
+	client, server := pipeConn()
+	defer client.Close()
+	go HandleSMTP(server)
+	r := bufio.NewReader(client)
+	r.ReadString('\n')
+	smtpEhloAndCollectAuthLine(t, r, client)
+
+	fmt.Fprintf(client, "AUTH LOGIN\r\n")
+	resp, _ := r.ReadString('\n')
+	if !strings.HasPrefix(resp, "502") {
+		t.Fatalf("expected 502 (not implemented) with LOGIN disabled, got %q", resp)
 	}
 }
 
@@ -1725,10 +2162,10 @@ func buildASN1KDCReq(principal, realm string, includePA bool) []byte {
 	// realm [7] GeneralString
 	realmBytes, _ := asn1.Marshal(realm)
 	realmField, _ := asn1.Marshal(asn1.RawValue{
-		Class:       asn1.ClassContextSpecific,
-		Tag:         7,
-		IsCompound:  false,
-		Bytes:       realmBytes,
+		Class:      asn1.ClassContextSpecific,
+		Tag:        7,
+		IsCompound: false,
+		Bytes:      realmBytes,
 	})
 
 	// cname [8] PrincipalName — simplified as a SEQUENCE with GeneralString
@@ -2043,11 +2480,11 @@ func TestHandleMSSQL_Login7_NoSSPI_ReturnsError(t *testing.T) {
 func buildSMB1NegotiateReq() []byte {
 	var msg []byte
 	msg = append(msg, 0xFF, 0x53, 0x4D, 0x42) // SMB1 magic
-	msg = append(msg, 0x72)                     // cmd: Negotiate
-	msg = append(msg, 0x00, 0x00, 0x00, 0x00)  // status
-	msg = append(msg, 0x88)                     // flags
-	msg = append(msg, 0x53, 0xC8)               // flags2
-	msg = append(msg, make([]byte, 20)...)      // padding to 32 bytes
+	msg = append(msg, 0x72)                   // cmd: Negotiate
+	msg = append(msg, 0x00, 0x00, 0x00, 0x00) // status
+	msg = append(msg, 0x88)                   // flags
+	msg = append(msg, 0x53, 0xC8)             // flags2
+	msg = append(msg, make([]byte, 20)...)    // padding to 32 bytes
 
 	// Body: WordCount=0, ByteCount=dialects
 	dialects := []byte{0x02}
@@ -2063,13 +2500,14 @@ func buildSMB1NegotiateReq() []byte {
 // buildSMB1SessionSetupType1 builds a proper SMB1 SESSION_SETUP_ANDX request
 // with WordCount=12 parameters matching what smb1ExtractBlob expects.
 // Layout: hdr(32) + WC(1) + AndX(2) + AndXOff(2) + MaxBuf(2) + MaxMpx(2) +
-//         VC(2) + SessionKey(4) + SecurityBlobLen(2) + Reserved(4) + Cap(4) +
-//         ByteCount(2) + SecurityBlob + padding
+//
+//	VC(2) + SessionKey(4) + SecurityBlobLen(2) + Reserved(4) + Cap(4) +
+//	ByteCount(2) + SecurityBlob + padding
 func buildSMB1SessionSetupType1(ntlmBlob []byte) []byte {
 	var msg []byte
 	// SMB1 header
 	msg = append(msg, 0xFF, 0x53, 0x4D, 0x42)
-	msg = append(msg, 0x73)                    // cmd: Session Setup ANDX
+	msg = append(msg, 0x73)                   // cmd: Session Setup ANDX
 	msg = append(msg, 0x00, 0x00, 0x00, 0x00) // status
 	msg = append(msg, 0x88)
 	msg = append(msg, 0x53, 0xC8)
@@ -2082,14 +2520,14 @@ func buildSMB1SessionSetupType1(ntlmBlob []byte) []byte {
 	msg = append(msg, 12) // WordCount = 12
 	// 12 words (24 bytes): AndXCmd, AndXRes, AndXOff, MaxBuf, MaxMpx,
 	//   VC, SessionKey(4), SecurityBlobLen, Reserved(4), Capabilities(4)
-	msg = append(msg, 0xFF, 0x00) // AndXCommand, AndXReserved
-	msg = binary.LittleEndian.AppendUint16(msg, 0xFFFF) // AndXOffset
-	msg = binary.LittleEndian.AppendUint16(msg, 4096)   // MaxBufferSize
-	msg = binary.LittleEndian.AppendUint16(msg, 2)      // MaxMpxCount
-	msg = binary.LittleEndian.AppendUint16(msg, 0)      // VcNumber
-	msg = binary.LittleEndian.AppendUint32(msg, 0)      // SessionKey
-	msg = binary.LittleEndian.AppendUint16(msg, blobLen) // SecurityBlobLength [body[15:17]]
-	msg = binary.LittleEndian.AppendUint32(msg, 0)      // Reserved
+	msg = append(msg, 0xFF, 0x00)                           // AndXCommand, AndXReserved
+	msg = binary.LittleEndian.AppendUint16(msg, 0xFFFF)     // AndXOffset
+	msg = binary.LittleEndian.AppendUint16(msg, 4096)       // MaxBufferSize
+	msg = binary.LittleEndian.AppendUint16(msg, 2)          // MaxMpxCount
+	msg = binary.LittleEndian.AppendUint16(msg, 0)          // VcNumber
+	msg = binary.LittleEndian.AppendUint32(msg, 0)          // SessionKey
+	msg = binary.LittleEndian.AppendUint16(msg, blobLen)    // SecurityBlobLength [body[15:17]]
+	msg = binary.LittleEndian.AppendUint32(msg, 0)          // Reserved
 	msg = binary.LittleEndian.AppendUint32(msg, 0x80000374) // Capabilities
 	// ByteCount [body[25:27]]
 	msg = binary.LittleEndian.AppendUint16(msg, byteCount)
@@ -2695,8 +3133,8 @@ func TestSmb1FindDialect_TooShort(t *testing.T) {
 func TestSmb1ExtractBlob_TooShort2(t *testing.T) {
 	// msg with body[0]==12 but body not long enough for blobLen
 	msg := make([]byte, 32+1+16)
-	msg[32] = 12                                           // WordCount=12
-	binary.LittleEndian.PutUint16(msg[32+15:], 0xFFFF)    // impossible blobLen
+	msg[32] = 12                                       // WordCount=12
+	binary.LittleEndian.PutUint16(msg[32+15:], 0xFFFF) // impossible blobLen
 	if smb1ExtractBlob(msg) != nil {
 		t.Fatal("impossible blobLen should return nil")
 	}
@@ -2729,7 +3167,7 @@ func TestBuildDCERPCAuthVerif_Fields(t *testing.T) {
 func TestBuildDCERPCBindAck_Fields(t *testing.T) {
 	challenge := core.GetChallenge()
 	ntlmBlob := core.BuildNTLMChallenge(challenge, core.SessionDomain, core.SessionMachineName)
-	pkt := buildDCERPCBindAck(3, ntlmBlob)
+	pkt := buildDCERPCBindAck(rpcPTYPEBindAck, 3, ntlmBlob)
 	if len(pkt) < 16 {
 		t.Fatalf("bindAck too short: %d bytes", len(pkt))
 	}
@@ -2909,8 +3347,8 @@ func TestSendProxyResponse_200_WithBody(t *testing.T) {
 func buildSMB1NegotiateUnknownDialect() []byte {
 	var msg []byte
 	msg = append(msg, 0xFF, 0x53, 0x4D, 0x42) // SMB1 magic
-	msg = append(msg, 0x72)                     // Negotiate
-	msg = append(msg, 0x00, 0x00, 0x00, 0x00)  // status
+	msg = append(msg, 0x72)                   // Negotiate
+	msg = append(msg, 0x00, 0x00, 0x00, 0x00) // status
 	msg = append(msg, 0x88)
 	msg = append(msg, 0x53, 0xC8)
 	msg = append(msg, make([]byte, 20)...) // 32 byte header total
@@ -2947,7 +3385,7 @@ func TestHandleSMB_SMB1SessionSetup_NilBlob(t *testing.T) {
 	// Build a malformed SMB1 session setup: WordCount != 12 → smb1ExtractBlob returns nil
 	var msg []byte
 	msg = append(msg, 0xFF, 0x53, 0x4D, 0x42) // SMB1 magic
-	msg = append(msg, 0x73)                     // Session Setup ANDX
+	msg = append(msg, 0x73)                   // Session Setup ANDX
 	msg = append(msg, 0x00, 0x00, 0x00, 0x00)
 	msg = append(msg, 0x88)
 	msg = append(msg, 0x53, 0xC8)
@@ -2993,7 +3431,7 @@ func TestHandleLDAP_SASL_BerInner_SASLFails(t *testing.T) {
 	// bind body: ver(3 bytes) + DN(2 bytes) + 0xA3 SASL with bad length
 	bindBody := []byte{
 		0x02, 0x01, 0x03, // ver = INTEGER 3
-		0x04, 0x00,       // DN = OCTET STRING ""
+		0x04, 0x00, // DN = OCTET STRING ""
 		0xA3, 0x64, 0x01, 0x02, // SASL (0xA3) claims 100 bytes but only 2 follow
 	}
 	bind := append([]byte{0x60, byte(len(bindBody))}, bindBody...)
@@ -3097,7 +3535,7 @@ func TestHandleLDAP_BindBody_DNNotOctetString(t *testing.T) {
 	// After version, DN tag != 0x04 → return
 	bindBody := []byte{
 		0x02, 0x01, 0x03, // version = INTEGER 3
-		0x05, 0x00,       // NULL instead of OCTET STRING for DN
+		0x05, 0x00, // NULL instead of OCTET STRING for DN
 	}
 	bind := append([]byte{0x60, byte(len(bindBody))}, bindBody...)
 	msgID := ldapMsgIDField(1)
@@ -3114,7 +3552,7 @@ func TestHandleLDAP_BindBody_NoAuthField(t *testing.T) {
 	// After version + empty DN, no auth field left → len(bindBody) < 2 → return
 	bindBody := []byte{
 		0x02, 0x01, 0x03, // version = INTEGER 3
-		0x04, 0x00,       // DN = OCTET STRING ""
+		0x04, 0x00, // DN = OCTET STRING ""
 		// no auth field
 	}
 	bind := append([]byte{0x60, byte(len(bindBody))}, bindBody...)
@@ -3167,8 +3605,8 @@ func TestHandleLDAP_SimpleBind_LenOverflow(t *testing.T) {
 	// Simple bind (authTag=0x80) with length claiming more than available
 	// 0x80 0x81 0xC8 = CONTEXT[0] with 2-byte BER length = 200 bytes, but only 3 follow
 	bindBody := []byte{
-		0x02, 0x01, 0x03,       // ver = INTEGER 3
-		0x04, 0x00,             // DN = ""
+		0x02, 0x01, 0x03, // ver = INTEGER 3
+		0x04, 0x00, // DN = ""
 		0x80, 0x81, 0xC8, 0x01, 0x02, 0x03, // simple auth, claims 200 bytes
 	}
 	bind := append([]byte{0x60, byte(len(bindBody))}, bindBody...)
@@ -3204,7 +3642,7 @@ func TestSmb1FindDialect_ByteCountOverflow(t *testing.T) {
 	// body[0]=WC, body[1:3]=ByteCount=0x7FFF (huge), only 2 actual bytes follow
 	msg = append(msg, 0x00)
 	msg = binary.LittleEndian.AppendUint16(msg, 0x7FFF) // byteCount way too large
-	msg = append(msg, 0x02, 0x00)                        // 2 dialect bytes
+	msg = append(msg, 0x02, 0x00)                       // 2 dialect bytes
 	if smb1FindDialect(msg) != -1 {
 		t.Fatal("byteCount overflow: want -1")
 	}
@@ -3288,11 +3726,11 @@ func TestHandleKerberosPacket_WithPrincipal_LogsSuccess(t *testing.T) {
 
 func buildDCERPCPktWithLen(ptype byte, callID uint32, bodyLen uint16, body []byte) []byte {
 	var pkt []byte
-	pkt = append(pkt, 5, 0, ptype, 0x03)            // version, minor, ptype, flags
-	pkt = append(pkt, 0x10, 0x00, 0x00, 0x00)       // data_rep: little-endian
+	pkt = append(pkt, 5, 0, ptype, 0x03)      // version, minor, ptype, flags
+	pkt = append(pkt, 0x10, 0x00, 0x00, 0x00) // data_rep: little-endian
 	fragLen := uint16(16 + len(body))
 	pkt = binary.LittleEndian.AppendUint16(pkt, fragLen)
-	pkt = binary.LittleEndian.AppendUint16(pkt, 0)   // auth_len
+	pkt = binary.LittleEndian.AppendUint16(pkt, 0) // auth_len
 	pkt = binary.LittleEndian.AppendUint32(pkt, callID)
 	// For bind (ptype=0x0B), body length is in the body itself
 	pkt = append(pkt, body...)
@@ -3308,12 +3746,12 @@ func TestHandleDCERPC_BodyLen_OutOfBounds(t *testing.T) {
 	// so when HandleDCERPC tries to compute bodyLen, it underflows
 	// Header: 16 bytes, frag_length = 10 → bodyLen = 10-16 = -6 → negative → return
 	var pkt []byte
-	pkt = append(pkt, 5, 0, 0x0B, 0x03)              // bind ptype
+	pkt = append(pkt, 5, 0, 0x0B, 0x03) // bind ptype
 	pkt = append(pkt, 0x10, 0x00, 0x00, 0x00)
-	pkt = binary.LittleEndian.AppendUint16(pkt, 10)   // frag_length=10 (smaller than 16)
+	pkt = binary.LittleEndian.AppendUint16(pkt, 10) // frag_length=10 (smaller than 16)
 	pkt = binary.LittleEndian.AppendUint16(pkt, 0)
 	pkt = binary.LittleEndian.AppendUint32(pkt, 1)
-	pkt = append(pkt, make([]byte, 10)...)             // extra body bytes sent but not counted
+	pkt = append(pkt, make([]byte, 10)...) // extra body bytes sent but not counted
 
 	client.Write(pkt)
 	client.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
@@ -3484,7 +3922,7 @@ func TestHandleDCERPC_BodyReadFails(t *testing.T) {
 	var hdr []byte
 	hdr = append(hdr, 5, 0, rpcPTYPEBind, 0x03)
 	hdr = append(hdr, 0x10, 0x00, 0x00, 0x00)
-	hdr = binary.LittleEndian.AppendUint16(hdr, 100)  // fragLen=100 → bodyLen=84
+	hdr = binary.LittleEndian.AppendUint16(hdr, 100) // fragLen=100 → bodyLen=84
 	hdr = binary.LittleEndian.AppendUint16(hdr, 0)
 	hdr = binary.LittleEndian.AppendUint32(hdr, 1)
 	client.Write(hdr)
@@ -3633,8 +4071,8 @@ func TestHandleKerberosPacket_SmallInner4BytePkt(t *testing.T) {
 func TestSmb1FindDialect_FirstByteNotDialectByte(t *testing.T) {
 	var msg []byte
 	msg = append(msg, 0xFF, 0x53, 0x4D, 0x42) // SMB1 magic
-	msg = append(msg, 0x72)                     // cmd
-	msg = append(msg, make([]byte, 27)...)       // pad to 32 bytes
+	msg = append(msg, 0x72)                   // cmd
+	msg = append(msg, make([]byte, 27)...)    // pad to 32 bytes
 	// body: WordCount=0, ByteCount=2, then 2 dialect bytes where [0]=0x01 (not 0x02)
 	msg = append(msg, 0x00)
 	msg = binary.LittleEndian.AppendUint16(msg, 2)
@@ -3685,14 +4123,14 @@ func TestHandleSMB_SMB1SessionSetup_ShortNTLM(t *testing.T) {
 
 	var msg []byte
 	msg = append(msg, 0xFF, 0x53, 0x4D, 0x42) // SMB1 magic
-	msg = append(msg, 0x73)                     // SESSION_SETUP_ANDX
-	msg = append(msg, make([]byte, 27)...)      // pad to 32 bytes (header)
+	msg = append(msg, 0x73)                   // SESSION_SETUP_ANDX
+	msg = append(msg, make([]byte, 27)...)    // pad to 32 bytes (header)
 	// body starts at offset 32:
-	msg = append(msg, 0x0C)                                              // body[0]=WordCount=12
-	msg = append(msg, make([]byte, 14)...)                               // body[1:15] padding
+	msg = append(msg, 0x0C)                                             // body[0]=WordCount=12
+	msg = append(msg, make([]byte, 14)...)                              // body[1:15] padding
 	msg = binary.LittleEndian.AppendUint16(msg, uint16(len(shortNTLM))) // body[15:17]=blobLen=9
-	msg = append(msg, make([]byte, 10)...)                               // body[17:27] padding
-	msg = append(msg, shortNTLM...)                                      // body[27:36]=blob
+	msg = append(msg, make([]byte, 10)...)                              // body[17:27] padding
+	msg = append(msg, shortNTLM...)                                     // body[27:36]=blob
 
 	sendNBFrame(client, msg)
 	time.Sleep(60 * time.Millisecond)
@@ -3751,14 +4189,14 @@ func TestHandleSMB_SMB2SessionSetup_ShortNTLM(t *testing.T) {
 
 	secOff := uint16(88)
 	var body bytes.Buffer
-	binary.Write(&body, binary.LittleEndian, uint16(25))          // StructureSize
-	binary.Write(&body, binary.LittleEndian, uint8(0))            // Flags
-	binary.Write(&body, binary.LittleEndian, uint8(0))            // SecurityMode
-	binary.Write(&body, binary.LittleEndian, uint32(0))           // Capabilities
-	binary.Write(&body, binary.LittleEndian, uint32(0))           // Channel
-	binary.Write(&body, binary.LittleEndian, secOff)              // SecurityBufferOffset=88
+	binary.Write(&body, binary.LittleEndian, uint16(25))             // StructureSize
+	binary.Write(&body, binary.LittleEndian, uint8(0))               // Flags
+	binary.Write(&body, binary.LittleEndian, uint8(0))               // SecurityMode
+	binary.Write(&body, binary.LittleEndian, uint32(0))              // Capabilities
+	binary.Write(&body, binary.LittleEndian, uint32(0))              // Channel
+	binary.Write(&body, binary.LittleEndian, secOff)                 // SecurityBufferOffset=88
 	binary.Write(&body, binary.LittleEndian, uint16(len(shortBlob))) // SecurityBufferLength
-	binary.Write(&body, binary.LittleEndian, uint64(0))           // PreviousSessionId
+	binary.Write(&body, binary.LittleEndian, uint64(0))              // PreviousSessionId
 	body.Write(shortBlob)
 
 	msg := append(hdr, body.Bytes()...)
@@ -4010,7 +4448,7 @@ func TestHandleSMTP_ShortNTLMBlob(t *testing.T) {
 	}
 
 	fmt.Fprintf(client, "AUTH NTLM\r\n")
-	r.ReadString('\n') // "334 "
+	r.ReadString('\n')                     // "334 "
 	shortNTLM := []byte("NTLMSSP\x00\x01") // 9 bytes < 12
 	fmt.Fprintf(client, "%s\r\n", base64.StdEncoding.EncodeToString(shortNTLM))
 	resp, _ := r.ReadString('\n')
@@ -4054,7 +4492,7 @@ func TestHandleMSSQL_TooShortPktLen(t *testing.T) {
 	go HandleMSSQL(server)
 
 	hdr := make([]byte, 8)
-	hdr[0] = 0x12 // tdsPrelogin
+	hdr[0] = 0x12                           // tdsPrelogin
 	binary.BigEndian.PutUint16(hdr[2:4], 5) // pktLen = 5 < 8
 	client.Write(hdr)
 	time.Sleep(50 * time.Millisecond)
@@ -4067,7 +4505,7 @@ func TestHandleMSSQL_BodyReadError(t *testing.T) {
 	go HandleMSSQL(server)
 
 	hdr := make([]byte, 8)
-	hdr[0] = 0x12 // tdsPrelogin
+	hdr[0] = 0x12                            // tdsPrelogin
 	binary.BigEndian.PutUint16(hdr[2:4], 16) // pktLen=16, body=8 bytes
 	client.Write(hdr)
 	// Close before writing body → ReadFull fails

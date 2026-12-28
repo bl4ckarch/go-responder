@@ -142,12 +142,12 @@ func HandleLDAP(c net.Conn) {
 				core.LogVerbose("LDAP NTLM Type1 from %s - issuing challenge", c.RemoteAddr())
 
 			case 3:
-				hash, user, domain, ntlmVer, err := core.ParseNTLMAuthenticate(ntlm, challenge)
+				hash, user, domain, ws, ntlmVer, err := core.ParseNTLMAuthenticate(ntlm, challenge)
 				if err != nil {
 					core.LogVerbose("LDAP NTLM parse: %v", err)
 					return
 				}
-				core.SaveCapture("LDAP", c.RemoteAddr().String(), user, domain, ntlmVer, hash)
+				core.SaveCaptureWithHost("LDAP", c.RemoteAddr().String(), user, domain, ws, ntlmVer, hash)
 				resp := ldapBindResponse(msgID, 49, nil)
 				c.Write(resp)
 				return

@@ -94,9 +94,9 @@ func HandleIMAP(c net.Conn) {
 			raw3, _ := base64.StdEncoding.DecodeString(type3Line)
 			ntlm3 := core.FindNTLMSSP(raw3)
 			if len(ntlm3) >= 12 && core.NTLMMsgType(ntlm3) == 3 {
-				hash, user, domain, ntlmVer, err := core.ParseNTLMAuthenticate(ntlm3, challenge)
+				hash, user, domain, ws, ntlmVer, err := core.ParseNTLMAuthenticate(ntlm3, challenge)
 				if err == nil {
-					core.SaveCapture("IMAP", c.RemoteAddr().String(), user, domain, ntlmVer, hash)
+					core.SaveCaptureWithHost("IMAP", c.RemoteAddr().String(), user, domain, ws, ntlmVer, hash)
 				}
 			}
 			send(tag + " NO [AUTHENTICATIONFAILED] Authentication credentials invalid")
