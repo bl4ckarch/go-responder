@@ -27,6 +27,12 @@ var (
 	// SelectiveMode: when true, poisoners skip hosts with SMB signing=required
 	// (unless they are DCs), concentrating poisoning on high-value targets.
 	SelectiveMode bool
+
+	// KerberosForceNTLM: when true, the Kerberos server answers every
+	// AS-REQ with KDC_ERR_ETYPE_NOSUPP instead of capturing the AS-REQ
+	// pre-auth hash, forcing the client to fall back to NTLM (captured by
+	// SMB/HTTP/etc). Mirrors Responder.conf's KerberosMode = FORCE_NTLM.
+	KerberosForceNTLM bool
 )
 
 func InitSession(challengeHex string) {

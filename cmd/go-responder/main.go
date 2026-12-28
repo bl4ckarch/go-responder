@@ -65,6 +65,18 @@ func main() {
 	wpad := flag.Bool("wpad", false, "Enable WPAD PAC file serving from HTTP server")
 	wpadProxy := flag.String("wpad-proxy", "", "Proxy host:port to advertise in WPAD PAC file (default: self:3128)")
 
+	mitm6 := flag.Bool("6", false, "Enable IPv6 DHCPv6/RA (mitm6-style) poisoning: advertise ourselves as IPv6 DNS server")
+	noSNMP := flag.Bool("no-snmp", false, "Disable SNMP server")
+	noMQTT := flag.Bool("no-mqtt", false, "Disable MQTT server")
+	noRDP := flag.Bool("no-rdp", false, "Disable RDP server")
+	noBrowser := flag.Bool("no-browser", false, "Disable NetBIOS Browser datagram sniffer (port 138)")
+	dhcp := flag.Bool("dhcp", false, "Enable rogue DHCP poisoning (disruptive - answers DHCPDISCOVER/REQUEST with us as DNS/router)")
+	dhcpPrimaryDNS := flag.String("dhcp-primary-dns", "", "Primary DNS to hand out via rogue DHCP (default: our IP)")
+	dhcpSecondaryDNS := flag.String("dhcp-secondary-dns", "", "Secondary DNS to hand out via rogue DHCP")
+	dhcpRouter := flag.String("dhcp-router", "", "Router/gateway to hand out via rogue DHCP (default: our IP)")
+	kerberosForceNTLM := flag.Bool("kerberos-force-ntlm", false, "Kerberos: respond KDC_ERR_ETYPE_NOSUPP to force client NTLM fallback instead of capturing AS-REQ")
+	configPath := flag.String("config", "", "Path to a Responder.conf-style config file (CLI flags override it)")
+
 	lnkgenDir := flag.String("lnkgen", "", "Generate trigger files (SCF/URL/LNK/desktop.ini) in this directory and exit")
 
 	respondTo := flag.String("RespondTo", "", "Comma-separated IPs to respond to (all others ignored)")
@@ -151,16 +163,33 @@ func main() {
 		}
 	}
 	core.InitSession(*challenge)
+
+	// Config file first (if given), so CLI flags below always win.
+	if *configPath != "" {
+		conf, err := core.LoadResponderConf(*configPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[-] Cannot read config file %s: %v\n", *configPath, err)
+			os.Exit(1)
+		}
+		conf.ApplyToGlobals()
+	}
+
 	core.AnalyzeMode = *analyze
 	core.LMMode = *lm
 	core.WPADEnabled = *wpad
 	core.WPADProxyHost = *wpadProxy
 	core.SelectiveMode = *selective
+	if *kerberosForceNTLM {
+		core.KerberosForceNTLM = true
+	}
 
-	core.RespondToIPs = core.ParseIPList(*respondTo)
-	core.DontRespondIPs = core.ParseIPList(*dontRespondTo)
-	core.RespondToNames = core.ParseNameList(*respondToName)
-	core.DontRespondNames = core.ParseNameList(*dontRespondToName)
+	core.RespondToIPs = append(core.RespondToIPs, core.ParseIPList(*respondTo)...)
+	core.DontRespondIPs = append(core.DontRespondIPs, core.ParseIPList(*dontRespondTo)...)
+	core.RespondToNames = append(core.RespondToNames, core.ParseNameList(*respondToName)...)
+	core.DontRespondNames = append(core.DontRespondNames, core.ParseNameList(*dontRespondToName)...)
+	if len(core.DontRespondToTLDs) == 0 {
+		core.DontRespondToTLDs = []string{"_dosvc"} // Windows Delivery Optimization - matches upstream default
+	}
 
 	hashDB, err := db.Open(*dbPath)
 	if err != nil {
@@ -175,13 +204,43 @@ func main() {
 	}
 
 	fmt.Print(banner)
-	printStartup(ip, *dbPath, *noSMB, *noHTTP, *noHTTPS, *noFTP, *noSMTP, *noPOP3, *noIMAP, *noLDAP, *noDNS, *noDCERPC, *noMSSQL, *noWinRM, *noKerberos, *noProxy, *selective)
+	printStartup(ip, *dbPath, startupFlags{
+		noSMB: *noSMB, noHTTP: *noHTTP, noHTTPS: *noHTTPS, noFTP: *noFTP, noSMTP: *noSMTP,
+		noPOP3: *noPOP3, noIMAP: *noIMAP, noLDAP: *noLDAP, noDNS: *noDNS, noDCERPC: *noDCERPC,
+		noMSSQL: *noMSSQL, noWinRM: *noWinRM, noKerberos: *noKerberos, noProxy: *noProxy,
+		noSNMP: *noSNMP, noMQTT: *noMQTT, noRDP: *noRDP, noBrowser: *noBrowser,
+		mitm6: *mitm6, dhcp: *dhcp, selective: *selective,
+	})
 
 	go poisoner.PoisonLLMNR(ip)
 	go poisoner.PoisonNBTNS(ip)
 	go poisoner.PoisonMDNS(ip)
 	if !*noDNS {
 		go poisoner.ServeDNS(ip)
+	}
+	if *dhcp {
+		opts := poisoner.DHCPOptions{ServerIP: ip}
+		if *dhcpPrimaryDNS != "" {
+			opts.PrimaryDNS = net.ParseIP(*dhcpPrimaryDNS)
+		}
+		if *dhcpSecondaryDNS != "" {
+			opts.SecondaryDNS = net.ParseIP(*dhcpSecondaryDNS)
+		}
+		if *dhcpRouter != "" {
+			opts.Router = net.ParseIP(*dhcpRouter)
+		}
+		go poisoner.ServeDHCP(ip, opts)
+	}
+	if *mitm6 {
+		if iface6, err := net.InterfaceByName(*iface); err == nil {
+			if ip6, err := core.GetIfaceLinkLocal(*iface); err == nil {
+				go poisoner.RunMITM6(iface6, ip6)
+			} else {
+				core.LogError("-6/mitm6: no link-local IPv6 address on %s: %v", *iface, err)
+			}
+		} else {
+			core.LogError("-6/mitm6: cannot resolve interface %s: %v", *iface, err)
+		}
 	}
 
 	if !*noSMB {
@@ -223,6 +282,18 @@ func main() {
 	if !*noProxy {
 		go server.ServeProxy(ip)
 	}
+	if !*noSNMP {
+		go server.ServeSNMP(ip)
+	}
+	if !*noMQTT {
+		go server.ServeMQTT(ip)
+	}
+	if !*noRDP {
+		go server.ServeRDP(ip)
+	}
+	if !*noBrowser {
+		go server.ServeBrowser(ip)
+	}
 
 	fmt.Println("[+] Listening for events...")
 	fmt.Println()
@@ -247,7 +318,13 @@ func main() {
 	printShutdown(hashDB)
 }
 
-func printStartup(ip net.IP, dbPath string, noSMB, noHTTP, noHTTPS, noFTP, noSMTP, noPOP3, noIMAP, noLDAP, noDNS, noDCERPC, noMSSQL, noWinRM, noKerberos, noProxy, selective bool) {
+type startupFlags struct {
+	noSMB, noHTTP, noHTTPS, noFTP, noSMTP, noPOP3, noIMAP, noLDAP, noDNS, noDCERPC bool
+	noMSSQL, noWinRM, noKerberos, noProxy, noSNMP, noMQTT, noRDP, noBrowser        bool
+	mitm6, dhcp, selective                                                         bool
+}
+
+func printStartup(ip net.IP, dbPath string, f startupFlags) {
 	on := func(disabled bool) string {
 		if disabled {
 			return core.CRed + "OFF" + core.CReset
@@ -259,23 +336,29 @@ func printStartup(ip net.IP, dbPath string, noSMB, noHTTP, noHTTPS, noFTP, noSMT
 	fmt.Printf("    LLMNR                      [%s]\n", on(false))
 	fmt.Printf("    NBT-NS                     [%s]\n", on(false))
 	fmt.Printf("    MDNS                       [%s]\n", on(false))
-	fmt.Printf("    DNS                        [%s]\n", on(noDNS))
+	fmt.Printf("    DNS                        [%s]\n", on(f.noDNS))
+	fmt.Printf("    DHCP (rogue, disruptive)   [%s]\n", on(!f.dhcp))
+	fmt.Printf("    IPv6 DHCPv6/RA (mitm6)     [%s]\n", on(!f.mitm6))
 	fmt.Println()
 
 	fmt.Printf("[+] Servers:\n")
-	fmt.Printf("    SMB server                 [%s]\n", on(noSMB))
-	fmt.Printf("    HTTP server                [%s]\n", on(noHTTP))
-	fmt.Printf("    HTTPS server               [%s]\n", on(noHTTPS))
-	fmt.Printf("    FTP server                 [%s]\n", on(noFTP))
-	fmt.Printf("    SMTP server                [%s]\n", on(noSMTP))
-	fmt.Printf("    POP3 server                [%s]\n", on(noPOP3))
-	fmt.Printf("    IMAP server                [%s]\n", on(noIMAP))
-	fmt.Printf("    LDAP server                [%s]\n", on(noLDAP))
-	fmt.Printf("    MSSQL server               [%s]\n", on(noMSSQL))
-	fmt.Printf("    DCE-RPC server             [%s]\n", on(noDCERPC))
-	fmt.Printf("    WinRM server               [%s]\n", on(noWinRM))
-	fmt.Printf("    Kerberos server            [%s]\n", on(noKerberos))
-	fmt.Printf("    HTTP Proxy                 [%s]\n", on(noProxy))
+	fmt.Printf("    SMB server                 [%s]\n", on(f.noSMB))
+	fmt.Printf("    HTTP server                [%s]\n", on(f.noHTTP))
+	fmt.Printf("    HTTPS server               [%s]\n", on(f.noHTTPS))
+	fmt.Printf("    FTP server                 [%s]\n", on(f.noFTP))
+	fmt.Printf("    SMTP server                [%s]\n", on(f.noSMTP))
+	fmt.Printf("    POP3 server                [%s]\n", on(f.noPOP3))
+	fmt.Printf("    IMAP server                [%s]\n", on(f.noIMAP))
+	fmt.Printf("    LDAP server                [%s]\n", on(f.noLDAP))
+	fmt.Printf("    MSSQL server               [%s]\n", on(f.noMSSQL))
+	fmt.Printf("    DCE-RPC server             [%s]\n", on(f.noDCERPC))
+	fmt.Printf("    WinRM server               [%s]\n", on(f.noWinRM))
+	fmt.Printf("    Kerberos server            [%s]\n", on(f.noKerberos))
+	fmt.Printf("    HTTP Proxy                 [%s]\n", on(f.noProxy))
+	fmt.Printf("    SNMP server                [%s]\n", on(f.noSNMP))
+	fmt.Printf("    MQTT server                [%s]\n", on(f.noMQTT))
+	fmt.Printf("    RDP server (CredSSP)       [%s]\n", on(f.noRDP))
+	fmt.Printf("    Browser sniffer            [%s]\n", on(f.noBrowser))
 	fmt.Println()
 
 	fmt.Printf("[+] Generic Options:\n")
@@ -284,7 +367,7 @@ func printStartup(ip net.IP, dbPath string, noSMB, noHTTP, noHTTPS, noFTP, noSMT
 	fmt.Printf("    Challenge set              [%s]\n", core.ChallengeHexStr())
 	fmt.Printf("    LM downgrade               [%v]\n", core.LMMode)
 	fmt.Printf("    Analyze mode               [%v]\n", core.AnalyzeMode)
-	fmt.Printf("    Selective poisoning        [%v]\n", selective)
+	fmt.Printf("    Selective poisoning        [%v]\n", f.selective)
 	if core.WPADEnabled {
 		fmt.Printf("    WPAD                       [ON - proxy %s]\n", core.WPADProxyHost)
 	}

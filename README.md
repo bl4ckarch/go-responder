@@ -21,6 +21,8 @@ Captures NTLMv1/NTLMv2 hashes and cleartext credentials from LLMNR, NBT-NS, mDNS
 | NBT-NS | UDP 137 | NetBIOS Name Service |
 | mDNS | UDP 5353 | Multicast DNS |
 | DNS | TCP/UDP 53 | Rogue DNS server |
+| DHCPv6 + Router Advertisement | UDP 547 / ICMPv6 | mitm6-style IPv6 takeover - advertises us as the IPv6 DNS server (`-6`) |
+| Rogue DHCPv4 | UDP 67/68 | Hands out our IP as DNS/gateway to new DHCP clients (`-dhcp`, off by default - disruptive) |
 
 ### Capture Servers
 | Protocol | Port | Captures |
@@ -37,12 +39,19 @@ Captures NTLMv1/NTLMv2 hashes and cleartext credentials from LLMNR, NBT-NS, mDNS
 | DCE-RPC | random | NTLMv2 BIND/AUTH3 |
 | WinRM | 5985 | NTLMv2 |
 | HTTP Proxy | 3128 | NTLMv2, Basic auth cleartext |
-| Kerberos | 88 | AS-REQ principal capture |
+| Kerberos | 88 | AS-REQ pre-auth capture, or `-kerberos-force-ntlm` to force NTLM fallback instead |
+| SNMP | 161 | v1/v2c community strings, v3 USM auth (hashcat `-m 25000` family) |
+| MQTT | 1883 | CONNECT username/password (cleartext) |
+| RDP | 3389 | NTLMv1/v2 over CredSSP/NLA |
+
+### Recon (passive)
+- **NetBIOS Browser sniffer** (UDP 138) - fingerprints Domain Controller / Local Master Browser / Browser Election announcements on the wire. Logged in `-A`/`-v` mode. (Does not implement upstream's SMB-mailslot RAP `NetServerEnum3` active domain enumeration.)
 
 ### Additional
 - WPAD PAC file serving (auto-proxy poisoning)
 - Trigger file generation - SCF, URL, LNK, desktop.ini (for writable share attacks)
-- IP and hostname allow/deny filtering (`-RespondTo`, `-DontRespondTo`, `-RespondToName`, `-DontRespondToName`)
+- IP and hostname allow/deny filtering (`-RespondTo`, `-DontRespondTo`, `-RespondToName`, `-DontRespondToName`) - supports exact IPs, CIDR (`10.0.0.0/24`) and ranges (`10.20.1.100-150`), IPv6 included
+- `DontRespondToTLD` (mDNS) - never answers `_dosvc` (Windows Delivery Optimization) by default
 - NTLMv1 downgrade (`-lm`) for hashcat `-m 5500`
 - Fixed or random NTLM challenge (`-c`)
 - Analyze mode - log queries, never poison (`-A`)
@@ -50,6 +59,22 @@ Captures NTLMv1/NTLMv2 hashes and cleartext credentials from LLMNR, NBT-NS, mDNS
 - **Persistent credential DB** — JSON file tracks captured accounts across runs; already-known accounts are flagged `✓ KNOWN` instead of re-captured
 - **Rich capture output** — protocol-coloured cards show account, version, hashcat mode and hash at a glance
 - **ntlmrelayx compatible** — run with `-no-smb` to hand port 445 to ntlmrelayx for relay attacks
+- **Responder.conf-style config file** (`-config path/to/Responder.conf`) - reuses upstream's `[Responder Core]`/`[Kerberos]` INI keys (`RespondTo`, `DontRespondTo`, `DontRespondToTLD`, `Challenge`, `KerberosMode`, `AutoIgnoreAfterSuccess`, `CaptureMultipleCredentials`, `CaptureMultipleHashFromSameHost`); CLI flags always override it
+- `AutoIgnoreAfterSuccess` / `CaptureMultipleCredentials` / `CaptureMultipleHashFromSameHost` toggles (set via config file)
+
+## Feature parity with upstream Responder
+
+Implemented: all poisoners/servers upstream ships except where noted below. Deliberately different or not ported:
+
+| Upstream feature | Status |
+|---|---|
+| MultiRelay.py (built-in NTLM relay) | Not re-implemented by design - pair with impacket's `ntlmrelayx.py` instead (`-no-smb`); see "Pairing with ntlmrelayx" below |
+| QUIC/HTTP3 server (`servers/QUIC.py`) | Not implemented |
+| RunFinger.py / Icmp-Redirect.py / DNSUpdate.py / FindSQLSrv.py (standalone recon tools) | Not ported |
+| Browser.py's RAP `NetServerEnum3` active SMB domain enumeration | Not ported - passive NBT datagram fingerprinting only (see above) |
+| HTTP server `Serve-Exe`/`Serve-Html`/custom WPAD script/`HTMLToInject` (serving a payload EXE or injecting HTML into proxied pages) | Not ported |
+| MySQL (`MYSQL = On` in Responder.conf) | Not applicable - upstream itself has no MySQL server either, only a config toggle and a DNS SRV record |
+| DHCP poisoning strategy | Different implementation: upstream races the legitimate DHCP server with a spoofed-source-IP forged ACK (raw `AF_PACKET`/IP header injection); go-responder answers directly as its own rogue DHCP server (simpler, portable, no raw sockets) |
 
 ## Installation
 
@@ -87,6 +112,7 @@ Core:
   -c <hex>          Fixed 8-byte NTLM challenge (random if not set)
   -A                Analyze mode - log queries but do not poison
   -lm               Force NTLMv1 downgrade (removes EXTENDED_SESSIONSECURITY)
+  -config <file>    Load a Responder.conf-style config file (CLI flags override it)
 
 Disable servers:
   -no-smb           Disable SMB server
@@ -103,6 +129,20 @@ Disable servers:
   -no-winrm         Disable WinRM server
   -no-kerberos      Disable Kerberos server
   -no-proxy         Disable HTTP proxy
+  -no-snmp          Disable SNMP server
+  -no-mqtt          Disable MQTT server
+  -no-rdp           Disable RDP server
+  -no-browser       Disable NetBIOS Browser datagram sniffer
+
+IPv6 / DHCP:
+  -6                Enable mitm6-style DHCPv6+RA IPv6 takeover (advertise us as IPv6 DNS)
+  -dhcp             Enable rogue DHCPv4 poisoning (disruptive, off by default)
+  -dhcp-primary-dns <ip>    Primary DNS to hand out via rogue DHCP (default: our IP)
+  -dhcp-secondary-dns <ip>  Secondary DNS to hand out via rogue DHCP
+  -dhcp-router <ip>         Router/gateway to hand out via rogue DHCP (default: our IP)
+
+Kerberos:
+  -kerberos-force-ntlm      Answer AS-REQ with KDC_ERR_ETYPE_NOSUPP to force NTLM fallback
 
 Relay:
   -selective        Selective poisoning: only target hosts where SMB signing is not required
@@ -112,8 +152,8 @@ WPAD:
   -wpad-proxy <host:port>   Proxy to advertise in PAC file (default: self:3128)
 
 Filtering:
-  -RespondTo/-R <ip,...>          Only respond to these IPs
-  -DontRespondTo/-r <ip,...>      Never respond to these IPs
+  -RespondTo/-R <ip,...>          Only respond to these IPs/CIDRs/ranges
+  -DontRespondTo/-r <ip,...>      Never respond to these IPs/CIDRs/ranges
   -RespondToName/-T <host,...>    Only respond to these hostnames
   -DontRespondToName/-N <host,...> Never respond to these hostnames
 
@@ -220,8 +260,8 @@ $krb5pa$23$USER$REALM$hex-ciphertext
 bash test.sh
 ```
 
-Runs 164 unit tests covering all handler functions with 69.5% statement coverage.  
-The untested 30% is `serve*`/`poison*` infinite-loop listeners that require root and live network interfaces.
+Runs 340+ unit tests covering all handler/parser functions (`internal/server` ~83%, `internal/poisoner` ~64%, `internal/core` 48% statement coverage).  
+The untested remainder is mostly `serve*`/`poison*` infinite-loop listeners that require root and live network interfaces or raw sockets (tested instead via their exported `Handle*`/`Build*`/`Parse*` functions, which cover the actual protocol logic).
 
 ## Cracking captured hashes
 
@@ -229,6 +269,17 @@ The untested 30% is `serve*`/`poison*` infinite-loop listeners that require root
 hashcat -m 5600 hashes.txt /usr/share/wordlists/rockyou.txt    # NTLMv2
 hashcat -m 5500 hashes.txt /usr/share/wordlists/rockyou.txt    # NTLMv1
 ```
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the PR checklist (build/vet/test requirements,
+how to verify a protocol-fix claim, and red flags reviewers should watch for).
+
+## Upstream issue triage
+
+[docs/UPSTREAM-ISSUES.md](docs/UPSTREAM-ISSUES.md) tracks which of upstream Responder's
+GitHub issues are structurally fixed by the Go rewrite, which still apply here, and which
+are out of scope.
 
 ## Credits
 

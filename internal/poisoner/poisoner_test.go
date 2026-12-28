@@ -553,7 +553,7 @@ func TestBuildLLMNRResponse_TruncatedQType(t *testing.T) {
 	// 12-byte header + name {0x01, 0x41, 0x00} (3 bytes) + only 2 bytes for QTYPE (need 4)
 	query := make([]byte, 12)
 	query = append(query, 0x01, 0x41, 0x00) // name "A" + null
-	query = append(query, 0x00, 0x01)        // only 2 bytes (need QTYPE 2 + QCLASS 2)
+	query = append(query, 0x00, 0x01)       // only 2 bytes (need QTYPE 2 + QCLASS 2)
 	if BuildLLMNRResponse(query, net.ParseIP("10.0.0.1")) != nil {
 		t.Fatal("truncated QTYPE: want nil")
 	}
