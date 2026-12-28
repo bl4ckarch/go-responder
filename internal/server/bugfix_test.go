@@ -178,7 +178,7 @@ func TestKerberosHashUsesCiphertext(t *testing.T) {
 // 8-byte verifier header) — otherwise clients locate the NTLM challenge wrong.
 func TestDCERPCBindAckLayout(t *testing.T) {
 	ntlm := make([]byte, 40)
-	pkt := buildDCERPCBindAck(9, buildDCERPCAuthVerif(rpcAuthNTLM, 3, ntlm))
+	pkt := buildDCERPCBindAck(rpcPTYPEBindAck, 9, buildDCERPCAuthVerif(rpcAuthNTLM, 3, ntlm))
 
 	if fragLen := int(binary.LittleEndian.Uint16(pkt[8:10])); fragLen != len(pkt) {
 		t.Fatalf("frag_len = %d, packet is %d bytes", fragLen, len(pkt))

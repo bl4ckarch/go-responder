@@ -148,13 +148,13 @@ func handleHTTPNTLM(w http.ResponseWriter, r *http.Request, proto string) {
 		challenge := val.([8]byte)
 		connChallenges.Delete(clientHost(r.RemoteAddr))
 
-		hash, user, domain, ntlmVer, err := core.ParseNTLMAuthenticate(ntlm, challenge)
+		hash, user, domain, ws, ntlmVer, err := core.ParseNTLMAuthenticate(ntlm, challenge)
 		if err != nil {
 			core.LogVerbose("HTTP NTLM parse: %v", err)
 			w.WriteHeader(401)
 			return
 		}
-		core.SaveCapture(proto, r.RemoteAddr, user, domain, ntlmVer, hash)
+		core.SaveCaptureWithHost(proto, r.RemoteAddr, user, domain, ws, ntlmVer, hash)
 		w.Header().Set("WWW-Authenticate", "NTLM")
 		w.WriteHeader(401)
 

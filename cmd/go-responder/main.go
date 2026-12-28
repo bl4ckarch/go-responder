@@ -51,6 +51,7 @@ func main() {
 	noPOP3 := flag.Bool("no-pop3", false, "Disable POP3 server")
 	noIMAP := flag.Bool("no-imap", false, "Disable IMAP server")
 	noLDAP := flag.Bool("no-ldap", false, "Disable LDAP server")
+	noLDAPS := flag.Bool("no-ldaps", false, "Disable LDAPS (LDAP over TLS, port 636) server")
 	noDNS := flag.Bool("no-dns", false, "Disable DNS server")
 	noDCERPC := flag.Bool("no-dcerpc", false, "Disable DCE-RPC server")
 	noMSSQL := flag.Bool("no-mssql", false, "Disable MSSQL server")
@@ -75,6 +76,7 @@ func main() {
 	dhcpSecondaryDNS := flag.String("dhcp-secondary-dns", "", "Secondary DNS to hand out via rogue DHCP")
 	dhcpRouter := flag.String("dhcp-router", "", "Router/gateway to hand out via rogue DHCP (default: our IP)")
 	kerberosForceNTLM := flag.Bool("kerberos-force-ntlm", false, "Kerberos: respond KDC_ERR_ETYPE_NOSUPP to force client NTLM fallback instead of capturing AS-REQ")
+	smtpAuth := flag.String("smtp-auth", "", "Comma-separated SMTP AUTH mechanisms to advertise: ntlm,login,plain (default: all three; e.g. -smtp-auth login,plain drops NTLM to test downgrade)")
 	configPath := flag.String("config", "", "Path to a Responder.conf-style config file (CLI flags override it)")
 
 	lnkgenDir := flag.String("lnkgen", "", "Generate trigger files (SCF/URL/LNK/desktop.ini) in this directory and exit")
@@ -182,6 +184,7 @@ func main() {
 	if *kerberosForceNTLM {
 		core.KerberosForceNTLM = true
 	}
+	core.ApplySMTPAuthList(*smtpAuth)
 
 	core.RespondToIPs = append(core.RespondToIPs, core.ParseIPList(*respondTo)...)
 	core.DontRespondIPs = append(core.DontRespondIPs, core.ParseIPList(*dontRespondTo)...)
@@ -206,7 +209,7 @@ func main() {
 	fmt.Print(banner)
 	printStartup(ip, *dbPath, startupFlags{
 		noSMB: *noSMB, noHTTP: *noHTTP, noHTTPS: *noHTTPS, noFTP: *noFTP, noSMTP: *noSMTP,
-		noPOP3: *noPOP3, noIMAP: *noIMAP, noLDAP: *noLDAP, noDNS: *noDNS, noDCERPC: *noDCERPC,
+		noPOP3: *noPOP3, noIMAP: *noIMAP, noLDAP: *noLDAP, noLDAPS: *noLDAPS, noDNS: *noDNS, noDCERPC: *noDCERPC,
 		noMSSQL: *noMSSQL, noWinRM: *noWinRM, noKerberos: *noKerberos, noProxy: *noProxy,
 		noSNMP: *noSNMP, noMQTT: *noMQTT, noRDP: *noRDP, noBrowser: *noBrowser,
 		mitm6: *mitm6, dhcp: *dhcp, selective: *selective,
@@ -267,6 +270,9 @@ func main() {
 	if !*noLDAP {
 		go server.ServeLDAP(ip)
 	}
+	if !*noLDAPS {
+		go server.ServeLDAPS(ip)
+	}
 	if !*noDCERPC {
 		go server.ServeDCERPC(ip, core.SessionDCERPCPort)
 	}
@@ -319,9 +325,9 @@ func main() {
 }
 
 type startupFlags struct {
-	noSMB, noHTTP, noHTTPS, noFTP, noSMTP, noPOP3, noIMAP, noLDAP, noDNS, noDCERPC bool
-	noMSSQL, noWinRM, noKerberos, noProxy, noSNMP, noMQTT, noRDP, noBrowser        bool
-	mitm6, dhcp, selective                                                         bool
+	noSMB, noHTTP, noHTTPS, noFTP, noSMTP, noPOP3, noIMAP, noLDAP, noLDAPS, noDNS, noDCERPC bool
+	noMSSQL, noWinRM, noKerberos, noProxy, noSNMP, noMQTT, noRDP, noBrowser                 bool
+	mitm6, dhcp, selective                                                                  bool
 }
 
 func printStartup(ip net.IP, dbPath string, f startupFlags) {
@@ -350,6 +356,7 @@ func printStartup(ip net.IP, dbPath string, f startupFlags) {
 	fmt.Printf("    POP3 server                [%s]\n", on(f.noPOP3))
 	fmt.Printf("    IMAP server                [%s]\n", on(f.noIMAP))
 	fmt.Printf("    LDAP server                [%s]\n", on(f.noLDAP))
+	fmt.Printf("    LDAPS server               [%s]\n", on(f.noLDAPS))
 	fmt.Printf("    MSSQL server               [%s]\n", on(f.noMSSQL))
 	fmt.Printf("    DCE-RPC server             [%s]\n", on(f.noDCERPC))
 	fmt.Printf("    WinRM server               [%s]\n", on(f.noWinRM))

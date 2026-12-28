@@ -11,12 +11,14 @@ import (
 )
 
 const (
-	rpcPTYPEBind    = 0x0b
-	rpcPTYPEBindAck = 0x0c
-	rpcPTYPEAuth3   = 0x10
-	rpcPTYPERequest = 0x00
-	rpcPTYPEFault   = 0x03
-	rpcAuthNTLM     = 0x0a
+	rpcPTYPEBind             = 0x0b
+	rpcPTYPEBindAck          = 0x0c
+	rpcPTYPEAlterContext     = 0x0e // MS-RPCE 2.2.1.1.12 - additional presentation contexts on an existing connection
+	rpcPTYPEAlterContextResp = 0x0f
+	rpcPTYPEAuth3            = 0x10
+	rpcPTYPERequest          = 0x00
+	rpcPTYPEFault            = 0x03
+	rpcAuthNTLM              = 0x0a
 )
 
 func ServeDCERPC(ifaceIP net.IP, port int) {
@@ -67,9 +69,21 @@ func HandleDCERPC(c net.Conn) {
 		}
 
 		switch ptype {
-		case rpcPTYPEBind:
+		// BIND opens the connection's first presentation context; ALTER_CONTEXT
+		// (MS-RPCE 2.2.1.1.12) adds further ones on the same connection without
+		// renegotiating the transport. Clients that talk to several interfaces
+		// in one connection - notably Impacket's rpcmap.py and wmic's DCOM
+		// activation - send BIND once and then one ALTER_CONTEXT per extra
+		// interface. Both carry the same optional NTLM auth verifier and
+		// expect a structurally identical reply (bind_ack / alter_context_resp
+		// only differ in PDU type), so they share this handling.
+		case rpcPTYPEBind, rpcPTYPEAlterContext:
+			replyType := byte(rpcPTYPEBindAck)
+			if ptype == rpcPTYPEAlterContext {
+				replyType = rpcPTYPEAlterContextResp
+			}
 			if authLen == 0 {
-				c.Write(buildDCERPCBindAck(callID, nil))
+				c.Write(buildDCERPCBindAck(replyType, callID, nil))
 				continue
 			}
 			authVerifOff := len(body) - int(authLen) - 8
@@ -92,11 +106,17 @@ func HandleDCERPC(c net.Conn) {
 				return
 			}
 			if binary.LittleEndian.Uint32(ntlm[8:12]) != 1 {
-				return
+				// Not a fresh NTLM Type1 - most likely a per-message
+				// signature on an already-established security context
+				// (e.g. an ALTER_CONTEXT for a second interface after auth
+				// already completed on the first). Ack without reissuing a
+				// challenge.
+				c.Write(buildDCERPCBindAck(replyType, callID, nil))
+				continue
 			}
 			core.LogVerbose("DCE-RPC NTLM Type1 from %s", c.RemoteAddr())
 			ntlmChallenge := core.BuildNTLMChallenge(challenge, core.SessionDomain, core.SessionMachineName)
-			c.Write(buildDCERPCBindAck(callID, buildDCERPCAuthVerif(authType, authContextID, ntlmChallenge)))
+			c.Write(buildDCERPCBindAck(replyType, callID, buildDCERPCAuthVerif(authType, authContextID, ntlmChallenge)))
 
 		case rpcPTYPEAuth3:
 			if len(body) < 12 || authLen == 0 {
@@ -118,12 +138,12 @@ func HandleDCERPC(c net.Conn) {
 			if binary.LittleEndian.Uint32(ntlm[8:12]) != 3 {
 				return
 			}
-			hash, user, domain, ntlmVer, err := core.ParseNTLMAuthenticate(ntlm, challenge)
+			hash, user, domain, ws, ntlmVer, err := core.ParseNTLMAuthenticate(ntlm, challenge)
 			if err != nil {
 				core.LogVerbose("DCE-RPC NTLM parse: %v", err)
 				return
 			}
-			core.SaveCapture("DCE-RPC", c.RemoteAddr().String(), user, domain, ntlmVer, hash)
+			core.SaveCaptureWithHost("DCE-RPC", c.RemoteAddr().String(), user, domain, ws, ntlmVer, hash)
 			return
 
 		case rpcPTYPERequest:
@@ -157,7 +177,10 @@ func buildDCERPCAuthVerif(authType byte, contextID uint32, authValue []byte) []b
 	return av
 }
 
-func buildDCERPCBindAck(callID uint32, authVerif []byte) []byte {
+// buildDCERPCBindAck builds a bind_ack or alter_context_resp PDU - the two
+// share an identical body format (MS-RPCE 2.2.2.5), differing only in the
+// PDU type byte in the common header, so replyType selects which one to send.
+func buildDCERPCBindAck(replyType byte, callID uint32, authVerif []byte) []byte {
 	portStr := []byte{'1', '3', '5', 0x00}
 	var body []byte
 	body = append(body, 0xb8, 0x10)
@@ -197,7 +220,7 @@ func buildDCERPCBindAck(callID uint32, authVerif []byte) []byte {
 		authLen = uint16(len(authVerif) - 8)
 	}
 	fragLen := uint16(16 + len(body) + len(authVerif))
-	hdr := buildDCERPCHeader(rpcPTYPEBindAck, fragLen, authLen, callID)
+	hdr := buildDCERPCHeader(replyType, fragLen, authLen, callID)
 
 	out := append(hdr, body...)
 	if authVerif != nil {

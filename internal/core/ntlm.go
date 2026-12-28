@@ -132,15 +132,22 @@ func BuildNTLMChallenge(challenge [8]byte, domain, computer string) []byte {
 // NTLMv2 format: USER::DOMAIN:CHALLENGE:NTProofStr:blob  (hashcat -m 5600)
 // NTLMv1/ESS format: USER::DOMAIN:LMResp:NTResp:CHALLENGE (hashcat -m 5500)
 // version is "NTLMv1" when ntData is exactly 24 bytes, "NTLMv2" otherwise.
-func ParseNTLMAuthenticate(data []byte, challenge [8]byte) (hash, username, domain, version string, err error) {
+// ParseNTLMAuthenticate parses an NTLM Type3 (Authenticate) message. Besides
+// the hash and identity fields, it also returns the client's Workstation
+// name (MS-NLMP 2.2.1.3 WorkstationFields) - the hostname of the device
+// under test, visible in the Wireshark dissection of the same packet but
+// previously unused here (lgandx/Responder#296: this is in fact the exact
+// field upstream Responder's own SaveToDb schema reserves a slot for but
+// never populates).
+func ParseNTLMAuthenticate(data []byte, challenge [8]byte) (hash, username, domain, workstation, version string, err error) {
 	if len(data) < 12 || !strings.HasPrefix(string(data), NTLMSSPSig) {
-		return "", "", "", "", fmt.Errorf("not NTLMSSP")
+		return "", "", "", "", "", fmt.Errorf("not NTLMSSP")
 	}
 	if binary.LittleEndian.Uint32(data[8:12]) != 3 {
-		return "", "", "", "", fmt.Errorf("not type 3")
+		return "", "", "", "", "", fmt.Errorf("not type 3")
 	}
 	if len(data) < 52 {
-		return "", "", "", "", fmt.Errorf("too short")
+		return "", "", "", "", "", fmt.Errorf("too short")
 	}
 	field := func(off int) []byte {
 		if off+8 > len(data) {
@@ -157,6 +164,7 @@ func ParseNTLMAuthenticate(data []byte, challenge [8]byte) (hash, username, doma
 	ntData := field(20)
 	username = DecodeUTF16LE(field(36))
 	domain = DecodeUTF16LE(field(28))
+	workstation = DecodeUTF16LE(field(44))
 
 	if len(ntData) == 24 {
 		version = "NTLMv1"
@@ -167,7 +175,7 @@ func ParseNTLMAuthenticate(data []byte, challenge [8]byte) (hash, username, doma
 			hex.EncodeToString(challenge[:]))
 	} else {
 		if len(ntData) < 16 {
-			return "", "", "", "", fmt.Errorf("NtChallengeResponse too short")
+			return "", "", "", "", "", fmt.Errorf("NtChallengeResponse too short")
 		}
 		version = "NTLMv2"
 		hash = fmt.Sprintf("%s::%s:%s:%s:%s",
@@ -176,7 +184,7 @@ func ParseNTLMAuthenticate(data []byte, challenge [8]byte) (hash, username, doma
 			hex.EncodeToString(ntData[:16]),
 			hex.EncodeToString(ntData[16:]))
 	}
-	return hash, username, domain, version, nil
+	return hash, username, domain, workstation, version, nil
 }
 
 // ParseNTLMNegotiate extracts workstation, domain, and OS version from a Type1 message.

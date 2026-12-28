@@ -50,10 +50,10 @@ func HandleRDP(c net.Conn) {
 		core.LogError("RDP cert generation failed: %v", err)
 		return
 	}
-	tlsConn := tls.Server(c, &tls.Config{
+	tlsConn := tls.Server(c, tlsConfigWithKeyLog(&tls.Config{
 		Certificates: []tls.Certificate{cert},
 		MinVersion:   tls.VersionTLS10,
-	})
+	}))
 	tlsConn.SetDeadline(time.Now().Add(30 * time.Second))
 	if err := tlsConn.Handshake(); err != nil {
 		core.LogVerbose("RDP TLS handshake failed from %s: %v", c.RemoteAddr(), err)
@@ -86,11 +86,11 @@ func HandleRDP(c net.Conn) {
 	if len(ntlm3) < 12 || core.NTLMMsgType(ntlm3) != 3 {
 		return
 	}
-	hash, user, domain, ver, err := core.ParseNTLMAuthenticate(ntlm3, challenge)
+	hash, user, domain, ws, ver, err := core.ParseNTLMAuthenticate(ntlm3, challenge)
 	if err != nil {
 		return
 	}
-	core.SaveCapture("RDP", c.RemoteAddr().String(), user, domain, ver, hash)
+	core.SaveCaptureWithHost("RDP", c.RemoteAddr().String(), user, domain, ws, ver, hash)
 }
 
 // buildRDPNegoAnswer builds a TPKT/X.224-framed RDP Negotiation Response

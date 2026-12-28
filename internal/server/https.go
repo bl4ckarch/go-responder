@@ -36,10 +36,10 @@ func ServeHTTPS(ifaceIP net.IP) {
 		return
 	}
 
-	tlsLn := tls.NewListener(ln, &tls.Config{
+	tlsLn := tls.NewListener(ln, tlsConfigWithKeyLog(&tls.Config{
 		Certificates: []tls.Certificate{cert},
 		MinVersion:   tls.VersionTLS10,
-	})
+	}))
 
 	core.LogInfo("HTTPS listening on %s:443 (self-signed cert)", ifaceIP)
 	http.Serve(tlsLn, mux)

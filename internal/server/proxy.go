@@ -118,13 +118,13 @@ func HandleProxy(c net.Conn) {
 				sendProxyResponse(c, 407, "NTLM", nil)
 				return
 			}
-			hash, user, domain, ntlmVer, err := core.ParseNTLMAuthenticate(ntlm, challenge)
+			hash, user, domain, ws, ntlmVer, err := core.ParseNTLMAuthenticate(ntlm, challenge)
 			if err != nil {
 				core.LogVerbose("Proxy NTLM parse: %v", err)
 				sendProxyResponse(c, 407, "NTLM", nil)
 				return
 			}
-			core.SaveCapture("Proxy", c.RemoteAddr().String(), user, domain, ntlmVer, hash)
+			core.SaveCaptureWithHost("Proxy", c.RemoteAddr().String(), user, domain, ws, ntlmVer, hash)
 			sendProxyResponse(c, 407, "NTLM", nil)
 			return
 

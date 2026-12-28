@@ -31,10 +31,11 @@ Captures NTLMv1/NTLMv2 hashes and cleartext credentials from LLMNR, NBT-NS, mDNS
 | HTTP | 80 | NTLMv2, Basic auth cleartext |
 | HTTPS | 443 | NTLMv2 (self-signed cert) |
 | FTP | 21 | NTLMv2, cleartext |
-| SMTP | 25 | NTLMv2, inline token |
+| SMTP | 25 | NTLMv2, inline token, or `AUTH LOGIN`/`PLAIN` cleartext (`-smtp-auth` to restrict which mechanisms are advertised) |
 | POP3 | 110 | NTLMv2, cleartext USER/PASS |
 | IMAP | 143 | NTLMv2, cleartext LOGIN |
 | LDAP | 389 | NTLMv2 SASL, cleartext simple bind |
+| LDAPS | 636 | Same as LDAP, over TLS (self-signed cert) |
 | MSSQL | 1433 | NTLMv2 SSPI |
 | DCE-RPC | random | NTLMv2 BIND/AUTH3 |
 | WinRM | 5985 | NTLMv2 |
@@ -61,6 +62,9 @@ Captures NTLMv1/NTLMv2 hashes and cleartext credentials from LLMNR, NBT-NS, mDNS
 - **ntlmrelayx compatible** — run with `-no-smb` to hand port 445 to ntlmrelayx for relay attacks
 - **Responder.conf-style config file** (`-config path/to/Responder.conf`) - reuses upstream's `[Responder Core]`/`[Kerberos]` INI keys (`RespondTo`, `DontRespondTo`, `DontRespondToTLD`, `Challenge`, `KerberosMode`, `AutoIgnoreAfterSuccess`, `CaptureMultipleCredentials`, `CaptureMultipleHashFromSameHost`); CLI flags always override it
 - `AutoIgnoreAfterSuccess` / `CaptureMultipleCredentials` / `CaptureMultipleHashFromSameHost` toggles (set via config file)
+- **Device-under-test hostname** — captures the client's NTLM Workstation name (visible in a packet capture, but otherwise easy to miss) and shows it as a `Host` line in the capture card, across every protocol that authenticates via NTLM
+- **`SSLKEYLOGFILE`** — set the env var to log TLS session secrets for HTTPS/LDAPS/RDP, so captured sessions can be decrypted and inspected in Wireshark
+- **Per-connection NTLM challenge** — unless `-c` fixes one, a fresh random challenge is generated for every connection (not one value reused for the whole run), matching upstream's default and avoiding precomputation/correlation across captures from the same engagement
 
 ## Feature parity with upstream Responder
 
@@ -70,7 +74,7 @@ Implemented: all poisoners/servers upstream ships except where noted below. Deli
 |---|---|
 | MultiRelay.py (built-in NTLM relay) | Not re-implemented by design - pair with impacket's `ntlmrelayx.py` instead (`-no-smb`); see "Pairing with ntlmrelayx" below |
 | QUIC/HTTP3 server (`servers/QUIC.py`) | Not implemented |
-| RunFinger.py / Icmp-Redirect.py / DNSUpdate.py / FindSQLSrv.py (standalone recon tools) | Not ported |
+| RunFinger.py / Icmp-Redirect.py / DNSUpdate.py / FindSQLSrv.py (standalone recon tools) | Not ported - see [docs/UPSTREAM-ISSUES.md](docs/UPSTREAM-ISSUES.md) |
 | Browser.py's RAP `NetServerEnum3` active SMB domain enumeration | Not ported - passive NBT datagram fingerprinting only (see above) |
 | HTTP server `Serve-Exe`/`Serve-Html`/custom WPAD script/`HTMLToInject` (serving a payload EXE or injecting HTML into proxied pages) | Not ported |
 | MySQL (`MYSQL = On` in Responder.conf) | Not applicable - upstream itself has no MySQL server either, only a config toggle and a DNS SRV record |
@@ -133,6 +137,7 @@ Disable servers:
   -no-mqtt          Disable MQTT server
   -no-rdp           Disable RDP server
   -no-browser       Disable NetBIOS Browser datagram sniffer
+  -no-ldaps         Disable LDAPS (LDAP over TLS, port 636) server
 
 IPv6 / DHCP:
   -6                Enable mitm6-style DHCPv6+RA IPv6 takeover (advertise us as IPv6 DNS)
@@ -143,6 +148,10 @@ IPv6 / DHCP:
 
 Kerberos:
   -kerberos-force-ntlm      Answer AS-REQ with KDC_ERR_ETYPE_NOSUPP to force NTLM fallback
+
+SMTP:
+  -smtp-auth <list>         Comma-separated AUTH mechanisms to advertise: ntlm,login,plain
+                            (default: all three; e.g. -smtp-auth login,plain drops NTLM to test downgrade)
 
 Relay:
   -selective        Selective poisoning: only target hosts where SMB signing is not required
@@ -260,7 +269,7 @@ $krb5pa$23$USER$REALM$hex-ciphertext
 bash test.sh
 ```
 
-Runs 340+ unit tests covering all handler/parser functions (`internal/server` ~83%, `internal/poisoner` ~64%, `internal/core` 48% statement coverage).  
+Runs 375+ unit tests covering all handler/parser functions (`internal/server` ~82%, `internal/poisoner` ~62%, `internal/core` ~53%, `internal/db` ~72% statement coverage).  
 The untested remainder is mostly `serve*`/`poison*` infinite-loop listeners that require root and live network interfaces or raw sockets (tested instead via their exported `Handle*`/`Build*`/`Parse*` functions, which cover the actual protocol logic).
 
 ## Cracking captured hashes

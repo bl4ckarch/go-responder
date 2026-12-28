@@ -100,9 +100,9 @@ func HandleFTP(c net.Conn) {
 				send("530 Authentication failed")
 				return
 			}
-			hash, user, domain, ntlmVer, err := core.ParseNTLMAuthenticate(ntlm3, challenge)
+			hash, user, domain, ws, ntlmVer, err := core.ParseNTLMAuthenticate(ntlm3, challenge)
 			if err == nil {
-				core.SaveCapture("FTP", c.RemoteAddr().String(), user, domain, ntlmVer, hash)
+				core.SaveCaptureWithHost("FTP", c.RemoteAddr().String(), user, domain, ws, ntlmVer, hash)
 			}
 			send("530 Authentication failed")
 			return
