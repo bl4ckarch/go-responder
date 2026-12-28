@@ -1811,7 +1811,7 @@ func buildASN1KDCReq(principal, realm string, includePA bool) []byte {
 
 func TestHandleKerberosPacket_TooShort(t *testing.T) {
 	// Should not panic
-	handleKerberosPacket([]byte{0x01, 0x02}, nil)
+	handleKerberosPacket([]byte{0x01, 0x02}, nil, nil)
 }
 
 func TestHandleKerberosPacket_UnknownTag(t *testing.T) {
@@ -1822,7 +1822,7 @@ func TestHandleKerberosPacket_UnknownTag(t *testing.T) {
 		IsCompound: true,
 		Bytes:      []byte{0x01, 0x02},
 	})
-	handleKerberosPacket(data, nil)
+	handleKerberosPacket(data, nil, nil)
 }
 
 func TestHandleKerberosPacket_ASReq_NoPrincipal(t *testing.T) {
@@ -1830,7 +1830,7 @@ func TestHandleKerberosPacket_ASReq_NoPrincipal(t *testing.T) {
 	inner := []byte{byte(asn1.ClassApplication<<6 | 0x20 | asReqTag), 0x02, 0x01, 0x02}
 	// Wrap in SEQUENCE
 	data := append([]byte{0x30, byte(len(inner))}, inner...)
-	handleKerberosPacket(data, nil)
+	handleKerberosPacket(data, nil, nil)
 }
 
 func TestParseKDCReq_Empty(t *testing.T) {
@@ -2380,7 +2380,7 @@ func TestHandleKerberosPacket_ASReq_Valid(t *testing.T) {
 	})
 
 	// Should not panic
-	handleKerberosPacket(outer, nil)
+	handleKerberosPacket(outer, nil, nil)
 }
 
 func TestHandleKerberosPacket_TGSReq(t *testing.T) {
@@ -2389,7 +2389,7 @@ func TestHandleKerberosPacket_TGSReq(t *testing.T) {
 	appBytes := append([]byte{byte(asn1.ClassApplication<<6 | 0x20 | tgsReqTag), byte(len(inner))}, inner...)
 	// Wrap in SEQUENCE
 	data := append([]byte{0x30, byte(len(appBytes))}, appBytes...)
-	handleKerberosPacket(data, nil)
+	handleKerberosPacket(data, nil, nil)
 }
 
 func TestHandleKerberosPacket_ASReq_WithPAEncTimestamp(t *testing.T) {
@@ -2438,7 +2438,7 @@ func TestHandleKerberosPacket_ASReq_WithPAEncTimestamp(t *testing.T) {
 		Class: asn1.ClassUniversal, Tag: asn1.TagSequence, IsCompound: true, Bytes: appTag,
 	})
 
-	handleKerberosPacket(outer, nil)
+	handleKerberosPacket(outer, nil, nil)
 	// Hash may or may not be captured depending on how parsePAData decodes the nested ASN.1
 	// The important thing is it doesn't panic and exercises the hash-save path
 }
@@ -2846,7 +2846,7 @@ func TestHandleSMB_UnknownMagic_Returns(t *testing.T) {
 func TestHandleKerberosPacket_InvalidOuterASN1(t *testing.T) {
 	// Outer 0x30 SEQUENCE with invalid inner ASN.1
 	data := []byte{0x30, 0x03, 0xFF, 0xFF, 0xFF}
-	handleKerberosPacket(data, nil)
+	handleKerberosPacket(data, nil, nil)
 }
 
 func TestHandleKerberosPacket_Direct_ASReq(t *testing.T) {
@@ -2854,7 +2854,7 @@ func TestHandleKerberosPacket_Direct_ASReq(t *testing.T) {
 	// APPLICATION class = 0x40, compound = 0x20, tag = 10 → 0x6A
 	inner := []byte{0x30, 0x02, 0x01, 0x02}
 	pkt := append([]byte{0x6A, byte(len(inner))}, inner...)
-	handleKerberosPacket(pkt, nil)
+	handleKerberosPacket(pkt, nil, nil)
 }
 
 // ─── generateSelfSignedCert additional coverage ───────────────────────────────
@@ -3233,13 +3233,13 @@ func TestParsePrincipalName_NoTag1(t *testing.T) {
 func TestHandleKerberosPacket_OuterASN1Truncated(t *testing.T) {
 	// Outer SEQUENCE (0x30) claims 10 bytes but only 2 follow → Unmarshal fails
 	data := []byte{0x30, 0x0A, 0x01, 0x02}
-	handleKerberosPacket(data, nil) // must not panic
+	handleKerberosPacket(data, nil, nil) // must not panic
 }
 
 func TestHandleKerberosPacket_OuterWith1ByteInner(t *testing.T) {
 	// Outer SEQUENCE with exactly 1 byte inner → len(data)<2 after Unmarshal
 	inner := []byte{0x30, 0x01, 0x00} // SEQUENCE containing one zero byte
-	handleKerberosPacket(inner, nil)
+	handleKerberosPacket(inner, nil, nil)
 }
 
 func TestHandleKerberosPacket_MalformedAppTag(t *testing.T) {
@@ -3249,7 +3249,7 @@ func TestHandleKerberosPacket_MalformedAppTag(t *testing.T) {
 	outer, _ := asn1.Marshal(asn1.RawValue{
 		Class: asn1.ClassUniversal, Tag: asn1.TagSequence, IsCompound: true, Bytes: appBytes,
 	})
-	handleKerberosPacket(outer, nil)
+	handleKerberosPacket(outer, nil, nil)
 }
 
 func TestHandleKerberosPacket_WithPrincipal_LogsSuccess(t *testing.T) {
@@ -3281,7 +3281,7 @@ func TestHandleKerberosPacket_WithPrincipal_LogsSuccess(t *testing.T) {
 	})
 	// Even if principal isn't parsed (due to GeneralString vs UTF8String),
 	// this exercises the principal != "" branch pathway
-	handleKerberosPacket(outer, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 88})
+	handleKerberosPacket(outer, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 88}, nil)
 }
 
 // ─── HandleDCERPC – bodyLen bounds check ─────────────────────────────────────
@@ -3626,7 +3626,7 @@ func TestHandleKerberosPacket_SmallInner4BytePkt(t *testing.T) {
 	// 4-byte pkt: SEQUENCE with 1-byte inner (0x30 0x01 0x00 0xFF)
 	// len(pkt)=4 passes first check; after Unmarshal raw.Bytes={0x00}, len=1<2 → return
 	pkt := []byte{0x30, 0x01, 0x00, 0xFF}
-	handleKerberosPacket(pkt, nil)
+	handleKerberosPacket(pkt, nil, nil)
 }
 
 // smb1FindDialect: dialects[0] != 0x02 → break

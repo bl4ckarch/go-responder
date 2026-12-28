@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -167,10 +168,44 @@ func printCapture(protocol, source, username, domain, version, detail string, is
 	fmt.Printf("%s%s%s\n", CDim, sep, CReset)
 }
 
+// capturedHosts tracks which source hosts (IP, without port) have yielded at
+// least one capture, for AutoIgnoreAfterSuccess / CaptureMultipleHashFromSameHost.
+var (
+	capturedHosts   = map[string]bool{}
+	capturedHostsMu sync.Mutex
+)
+
+// hostOf strips the port from a "host:port" source string, if present.
+func hostOf(source string) string {
+	if h, _, err := net.SplitHostPort(source); err == nil {
+		return h
+	}
+	return source
+}
+
+// AlreadyCapturedFrom reports whether we've already captured at least one
+// credential from this source host. Used by AutoIgnoreAfterSuccess.
+func AlreadyCapturedFrom(source string) bool {
+	capturedHostsMu.Lock()
+	defer capturedHostsMu.Unlock()
+	return capturedHosts[hostOf(source)]
+}
+
+func markCapturedFrom(source string) {
+	capturedHostsMu.Lock()
+	capturedHosts[hostOf(source)] = true
+	capturedHostsMu.Unlock()
+}
+
 // SaveCapture is the primary entry point for all hash/credential captures.
 // It deduplicates against the persistent DB, renders a capture card, writes
 // to the hashcat-compatible text file (new hashes only), and updates the DB.
 func SaveCapture(protocol, source, username, domain, version, hash string) {
+	if !CaptureMultipleHashFromSameHost && AlreadyCapturedFrom(source) {
+		LogVerbose("Skipping capture from %s (CaptureMultipleHashFromSameHost=Off, already captured)", source)
+		return
+	}
+
 	isNew := true
 	if HashDB != nil {
 		isNew = !HashDB.HasUser(username, domain)
@@ -191,6 +226,7 @@ func SaveCapture(protocol, source, username, domain, version, hash string) {
 	}
 
 	printCapture(protocol, source, username, domain, version, hash, isNew)
+	markCapturedFrom(source)
 
 	if !isNew {
 		return
@@ -226,6 +262,11 @@ func SaveCapture(protocol, source, username, domain, version, hash string) {
 
 // SaveCleartext logs a cleartext credential capture (no hashcat line written).
 func SaveCleartext(protocol, source, username, domain, password string) {
+	if !CaptureMultipleHashFromSameHost && AlreadyCapturedFrom(source) {
+		LogVerbose("Skipping capture from %s (CaptureMultipleHashFromSameHost=Off, already captured)", source)
+		return
+	}
+
 	isNew := true
 	if HashDB != nil {
 		isNew = !HashDB.HasUser(username, domain)
@@ -246,6 +287,7 @@ func SaveCleartext(protocol, source, username, domain, password string) {
 	}
 
 	printCapture(protocol, source, username, domain, "CLEARTEXT", password, isNew)
+	markCapturedFrom(source)
 
 	if isNew && HashDB != nil {
 		if err := HashDB.Add(db.Entry{

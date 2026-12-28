@@ -160,7 +160,7 @@ func TestKerberosHashUsesCiphertext(t *testing.T) {
 	core.ResetHashLog()
 
 	cipher := []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}
-	handleKerberosPacket(buildASReqWithPAData(t, buildEncryptedData(t, 23, cipher)), nil)
+	handleKerberosPacket(buildASReqWithPAData(t, buildEncryptedData(t, 23, cipher)), nil, nil)
 
 	data, err := os.ReadFile(outFile)
 	if err != nil {
