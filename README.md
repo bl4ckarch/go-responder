@@ -223,9 +223,17 @@ sudo ./release/go-responder-linux-amd64 -i vboxnet0 -v -no-smb -no-http
 ntlmrelayx.py -t smb://192.168.56.22 -smb2support -socks
 ```
 
-A poisoned name lookup on WINTERFELL (authenticating as a north domain admin) is relayed to CASTELBLACK (`signing:False`), and the relayed session dumps its secrets:
+**1. go-responder poisons the LLMNR / NBT-NS / mDNS name lookups on the segment:**
 
-![LLMNR/mDNS poisoning relayed through ntlmrelayx to a secretsdump of CASTELBLACK](docs/img/relay-secretsdump-castelblack.png)
+![go-responder poisoning LLMNR, NBT-NS and mDNS](docs/img/go-responder-poisoning.png)
+
+**2. a poisoned domain-admin authentication is relayed to CASTELBLACK (`signing:False`) and held as a live SOCKS session (AdminStatus TRUE):**
+
+![ntlmrelayx holding the relayed domain-admin SOCKS session](docs/img/ntlmrelayx-socks-admin.png)
+
+**3. secretsdump through the relayed session pulls CASTELBLACK's SAM, cached domain credentials, and LSA secrets:**
+
+![secretsdump of CASTELBLACK through the relayed session](docs/img/relay-secretsdump-castelblack.png)
 
 ### Testing against GOAD (Game of Active Directory)
 
