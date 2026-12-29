@@ -229,11 +229,13 @@ func saveCapture(protocol, source, username, domain, workstation, version, hash 
 
 	isNew := true
 	if HashDB != nil {
-		isNew = !HashDB.HasUser(username, domain)
+		// Dedup on the exact capture (account + hash): an identical hash
+		// re-captured is skipped, a different hash for the same account kept.
+		isNew = !HashDB.HasCapture(username, domain, hash)
 	} else {
-		// fall back to in-memory dedup when no DB is open
+		// fall back to in-memory dedup when no DB is open (same key: account+hash)
 		hashMu.Lock()
-		key := strings.ToLower(username + "@" + domain)
+		key := strings.ToLower(username+"\x00"+domain) + "\x00" + hash
 		for _, h := range HashLog {
 			if h == key {
 				isNew = false
@@ -256,12 +258,13 @@ func saveCapture(protocol, source, username, domain, workstation, version, hash 
 	// Persist to DB.
 	if HashDB != nil {
 		if err := HashDB.Add(db.Entry{
-			Protocol: protocol,
-			Source:   source,
-			Username: username,
-			Domain:   domain,
-			Version:  version,
-			Hash:     hash,
+			Protocol:    protocol,
+			Source:      source,
+			Username:    username,
+			Domain:      domain,
+			Workstation: workstation,
+			Version:     version,
+			Hash:        hash,
 		}); err != nil {
 			LogError("credential DB write failed: %v", err)
 		}
@@ -290,11 +293,13 @@ func SaveCleartext(protocol, source, username, domain, password string) {
 
 	isNew := true
 	if HashDB != nil {
-		isNew = !HashDB.HasUser(username, domain)
+		// Dedup on account + password: the same cleartext credential
+		// re-captured is skipped, a different password is kept.
+		isNew = !HashDB.HasCapture(username, domain, password)
 	} else {
-		// same in-memory fallback used by SaveCapture
+		// same in-memory fallback used by SaveCapture (account + password)
 		hashMu.Lock()
-		key := strings.ToLower(username + "@" + domain)
+		key := strings.ToLower(username+"\x00"+domain) + "\x00" + password
 		for _, h := range HashLog {
 			if h == key {
 				isNew = false
